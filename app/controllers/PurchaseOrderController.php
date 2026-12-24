@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/BaseController.php';
+require_once __DIR__ . '/../models/Payment.php';
 require_once __DIR__ . '/../services/PurchaseOrderConverter.php';
 
 class PurchaseOrderController extends BaseController {
@@ -125,7 +126,7 @@ class PurchaseOrderController extends BaseController {
         $filterSupplier = null;
         if ($partyId > 0) {
             $partyRow = $this->db->fetchOne(
-                'SELECT id, name FROM parties WHERE id = ? AND is_active = 1',
+                'SELECT id, name FROM parties WHERE id = ?',
                 [$partyId]
             );
             if ($partyRow) {
@@ -183,7 +184,7 @@ class PurchaseOrderController extends BaseController {
         $currency     = $this->input('currency') ?: 'AED';
         // Foreign price is a manual record/reminder only — no KWD conversion.
         $exchangeRate = 1;
-        $items        = $this->collectPostedPoItems($currency, '?page=purchaseorders&action=create');
+        $items        = $this->collectPostedPoItems($currency, '?page=purchaseorders&action=create', true);
 
         $subtotalForeign = array_sum(array_column($items, 'total_foreign'));
         $subtotalKwd     = array_sum(array_column($items, 'total_kwd'));
@@ -235,6 +236,7 @@ class PurchaseOrderController extends BaseController {
 
             // Deduct paid amount from selected account and record payment
             if ($paidKwd > 0 && $accountId) {
+                (new Payment())->assertCanDebit((int) $accountId, (float) $paidKwd);
                 $this->db->execute(
                     "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?",
                     [$paidKwd, $accountId]
@@ -374,10 +376,13 @@ class PurchaseOrderController extends BaseController {
         $poDocuments = $this->listPoDocuments((int) $po['id'], (int) $po['warehouse_id']);
         $poDocTypes  = self::PO_DOC_TYPES;
         $poProgress  = $this->buildPoProgressHistory($po);
+        $poPayments = $this->listPoAdvancePayments((int) $po['id'], (int) ($po['warehouse_id'] ?? 0));
+        $poAdvanceEditable = $this->poAdvancePaymentsEditable($po);
 
         $pageTitle = 'PO — ' . $po['po_no'];
         $page      = 'purchaseorders';
         $skipListAssets = true;
+        $poShowAnchor = true;
 
         ob_start();
         include __DIR__ . '/../views/purchase_orders/show.php';
@@ -471,6 +476,63 @@ class PurchaseOrderController extends BaseController {
         ];
     }
 
+    /**
+     * Active Payment Out rows posted on this purchase order.
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function listPoAdvancePayments(int $poId, int $warehouseId): array {
+        if ($poId <= 0) {
+            return [];
+        }
+        $wh = $warehouseId > 0 ? $warehouseId : 1;
+        return $this->db->fetchAll(
+            "SELECT py.id, py.payment_no, py.date, py.amount, py.notes,
+                    a.name AS account_name
+             FROM payments py
+             LEFT JOIN accounts a ON a.id = py.account_id
+             WHERE py.ref_type = 'purchase_order'
+               AND py.ref_id = ?
+               AND py.status = 'active'
+               AND COALESCE(py.warehouse_id, 1) = ?
+             ORDER BY py.date DESC, py.id DESC",
+            [$poId, $wh]
+        );
+    }
+
+    /** Open advance only: draft/paid, goods not received, not on a live purchase invoice. */
+    private function poAdvancePaymentsEditable(array $po): bool {
+        if (!in_array((string) ($po['status'] ?? ''), ['draft', 'paid'], true)) {
+            return false;
+        }
+        $poId = (int) ($po['id'] ?? 0);
+        if ($poId <= 0) {
+            return false;
+        }
+        $applied = $this->db->fetchOne(
+            "SELECT s.id
+             FROM shipment_purchase_orders spo
+             JOIN shipments s ON s.id = spo.shipment_id
+             WHERE spo.po_id = ? AND s.status = 'applied'
+             LIMIT 1",
+            [$poId]
+        );
+        if ($applied) {
+            return false;
+        }
+        $convertedTo = (int) ($po['converted_to'] ?? 0);
+        if ($convertedTo > 0) {
+            $purchase = $this->db->fetchOne(
+                'SELECT status FROM purchases WHERE id = ?',
+                [$convertedTo]
+            );
+            if ($purchase && (string) ($purchase['status'] ?? '') !== 'cancelled') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // ─── PO document attachments ──────────────────────────────────────────────
     public function uploadDoc(): void {
         if (!Auth::can('purchases', 'edit') && !Auth::can('purchases', 'add')) {
@@ -536,7 +598,7 @@ class PurchaseOrderController extends BaseController {
         );
 
         $this->flash('success', 'Document uploaded.');
-        $this->redirect('?page=purchaseorders&action=show&id=' . $poId);
+        $this->redirect('?page=purchaseorders&action=show&id=' . $poId . '#poDocumentsCard');
     }
 
     public function downloadDoc(): void {
@@ -741,15 +803,33 @@ class PurchaseOrderController extends BaseController {
             return;
         }
 
+        Payment::ensureTtChargeSchema($this->db);
         $this->db->beginTransaction();
         try {
-            // Only deduct the unpaid portion (accounts for partial payments during PO creation)
+            // Only the unpaid order total. A bank fee is extra and is not added to paid_kwd.
             $alreadyPaid  = (float)($po['paid_kwd'] ?? 0);
             $totalKwd     = $this->poTotalKwd($po);
             $deductAmount = round($totalKwd - $alreadyPaid, 3);
             if ($deductAmount <= $this->poPaidTolerance($totalKwd)) {
                 $deductAmount = 0;
             }
+
+            $accRow = $this->db->fetchOne(
+                'SELECT id, name, type FROM accounts WHERE id = ?',
+                [$accountId]
+            );
+            if (!$accRow) {
+                throw new Exception('Account not found.');
+            }
+            $accType = self::normalizeAccountType(
+                (string) ($accRow['type'] ?? ''),
+                (string) ($accRow['name'] ?? '')
+            );
+            $ttCharge = round(max(0, $this->inputFloat('tt_charge_kwd')), 3);
+            if ($accType !== 'bank' || $deductAmount <= 0.001) {
+                $ttCharge = 0.0;
+            }
+            $cashLeaving = round($deductAmount + $ttCharge, 3);
 
             $this->db->execute(
                 "UPDATE purchase_orders
@@ -758,26 +838,37 @@ class PurchaseOrderController extends BaseController {
                  WHERE id=?",
                 [$accountId, $id]
             );
-            if ($deductAmount > 0.001) {
+            if ($cashLeaving > 0.001) {
+                $payment = new Payment();
+                $payment->assertCanDebit((int) $accountId, $cashLeaving);
                 $this->db->execute(
                     "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?",
-                    [$deductAmount, $accountId]
+                    [$cashLeaving, $accountId]
                 );
+            }
+            if ($deductAmount > 0.001) {
                 $lastPay = $this->db->fetchOne("SELECT payment_no FROM payments ORDER BY id DESC LIMIT 1 FOR UPDATE");
                 $payNum  = $lastPay ? (int) substr($lastPay['payment_no'], 4) : 0;
                 $payNo   = 'PAY-' . str_pad($payNum + 1, 6, '0', STR_PAD_LEFT);
+                $method  = $accType === 'bank' ? 'bank' : 'cash';
                 $this->db->insert(
-                    "INSERT INTO payments (payment_no, ref_type, ref_id, party_id, payment_type, account_id, amount, payment_method, date, warehouse_id, created_by)
-                     VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    [$payNo, 'purchase_order', $id, $po['party_id'], 'out', $accountId, $deductAmount, 'bank',
+                    "INSERT INTO payments (payment_no, ref_type, ref_id, party_id, payment_type, account_id, amount, tt_charge_kwd, payment_method, date, warehouse_id, created_by)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    [$payNo, 'purchase_order', $id, $po['party_id'], 'out', $accountId, $deductAmount, $ttCharge, $method,
                      date('Y-m-d'), $po['warehouse_id'], Auth::id()]
                 );
             }
             $this->db->commit();
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::poPaymentsSaved($this->db, $id);
             self::clearDashboardCache((int) ($po['warehouse_id'] ?? 0));
             require_once __DIR__ . '/../models/Party.php';
             Party::clearBalanceListCache();
-            $this->flash('success', 'Purchase Order marked as Paid and account updated. Waiting for goods to arrive.');
+            $paidMsg = 'Purchase Order marked as Paid and account updated. Waiting for goods to arrive.';
+            if ($ttCharge > 0.0005) {
+                $paidMsg .= ' Bank charge ' . number_format($ttCharge, 3) . ' KWD left the account and is not part of the order.';
+            }
+            $this->flash('success', $paidMsg);
         } catch (Exception $e) {
             $this->db->rollback();
             $this->flash('error', 'Error: ' . $e->getMessage());
@@ -898,6 +989,11 @@ class PurchaseOrderController extends BaseController {
             );
 
             $this->db->commit();
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            foreach ($paymentIds as $creditPayId) {
+                PurchaseJournal::paymentSaved($this->db, (int) $creditPayId);
+            }
+            PurchaseJournal::poPaymentsSaved($this->db, $id);
             self::clearDashboardCache($poWh);
             require_once __DIR__ . '/../models/Party.php';
             Party::clearBalanceListCache();
@@ -973,6 +1069,8 @@ class PurchaseOrderController extends BaseController {
 
         try {
             $result = $purchaseModel->reverseToPoWithReversals($purchaseId, (int) Auth::warehouseId());
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::purchaseCancelled($this->db, $purchaseId);
             $this->logActivity(
                 'reverse_purchase_to_po',
                 'purchase_orders',
@@ -1005,6 +1103,139 @@ class PurchaseOrderController extends BaseController {
         }
     }
 
+    /**
+     * One-time removal of PO-000077 and PAY-001188.
+     * Puts the bank amount back so the transfer can be entered again.
+     */
+    public function purgeMistake(): void {
+        if (!Auth::isAdmin()) {
+            $this->flash('error', 'Admin access required.');
+            $this->redirect('?page=purchaseorders');
+            return;
+        }
+        if (!$this->isPost()) {
+            $this->flash('error', 'Invalid request method.');
+            $this->redirect('?page=purchaseorders');
+            return;
+        }
+
+        $id = $this->inputInt('id');
+        $po = $this->db->fetchOne("SELECT * FROM purchase_orders WHERE id = ?", [$id]);
+        if (!$po || (string) ($po['po_no'] ?? '') !== Payment::UNLOCK_PO_ADVANCE_NO) {
+            $this->flash('error', 'Only PO-000077 can be removed this way.');
+            $this->redirect('?page=purchaseorders');
+            return;
+        }
+        if (($po['status'] ?? '') === 'converted') {
+            $this->flash('error', 'This PO is already a purchase invoice. Reverse that invoice before removing the PO.');
+            $this->redirect('?page=purchaseorders&action=show&id=' . $id);
+            return;
+        }
+
+        $pay = $this->db->fetchOne(
+            "SELECT * FROM payments WHERE payment_no = 'PAY-001188' LIMIT 1"
+        );
+        if (!$pay) {
+            $this->flash('error', 'PAY-001188 was not found, so nothing was deleted.');
+            $this->redirect('?page=purchaseorders&action=show&id=' . $id);
+            return;
+        }
+        $payRefId = (int) ($pay['ref_id'] ?? 0);
+        if ($payRefId > 0 && $payRefId !== $id) {
+            $this->flash('error', 'PAY-001188 is linked to a different document, so nothing was deleted.');
+            $this->redirect('?page=purchaseorders&action=show&id=' . $id);
+            return;
+        }
+
+        $docs = [];
+        $this->db->beginTransaction();
+        try {
+            $pays = $this->db->fetchAll(
+                "SELECT * FROM payments
+                 WHERE id = ?
+                    OR (ref_type = 'purchase_order' AND ref_id = ?)
+                 FOR UPDATE",
+                [(int) $pay['id'], $id]
+            );
+            $seen = [];
+            foreach ($pays as $row) {
+                $pid = (int) ($row['id'] ?? 0);
+                if ($pid <= 0 || isset($seen[$pid])) {
+                    continue;
+                }
+                $seen[$pid] = true;
+                $amount = round((float) ($row['amount'] ?? 0), 3);
+                $accId = (int) ($row['account_id'] ?? 0);
+                if ($accId > 0 && $amount > 0 && ($row['payment_type'] ?? '') === 'out'
+                    && (string) ($row['status'] ?? 'active') !== 'cancelled'
+                ) {
+                    $this->db->fetchOne('SELECT id FROM accounts WHERE id = ? FOR UPDATE', [$accId]);
+                    $this->db->execute(
+                        'UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?',
+                        [$amount, $accId]
+                    );
+                }
+                $this->db->execute('DELETE FROM payments WHERE id = ?', [$pid]);
+            }
+
+            foreach ([
+                "DELETE ipa FROM import_payable_accruals ipa
+                 JOIN shipment_item_charges sic ON sic.id = ipa.shipment_item_charge_id
+                 JOIN purchase_order_items poi ON poi.id = sic.po_item_id
+                 WHERE poi.po_id = ?",
+                "DELETE sic FROM shipment_item_charges sic
+                 JOIN purchase_order_items poi ON poi.id = sic.po_item_id
+                 WHERE poi.po_id = ?",
+                'DELETE FROM shipment_purchase_orders WHERE po_id = ?',
+            ] as $extraSql) {
+                $this->db->execute('SAVEPOINT po_purge_extra');
+                try {
+                    $this->db->execute($extraSql, [$id]);
+                    $this->db->execute('RELEASE SAVEPOINT po_purge_extra');
+                } catch (Exception $e) {
+                    $this->db->execute('ROLLBACK TO SAVEPOINT po_purge_extra');
+                }
+            }
+
+            try {
+                $docs = $this->db->fetchAll(
+                    'SELECT stored_path FROM purchase_order_documents WHERE po_id = ?',
+                    [$id]
+                );
+                $this->db->execute('DELETE FROM purchase_order_documents WHERE po_id = ?', [$id]);
+            } catch (Exception $e) {
+                $docs = [];
+            }
+
+            $this->db->execute('DELETE FROM purchase_order_items WHERE po_id = ?', [$id]);
+            $this->db->execute('DELETE FROM purchase_orders WHERE id = ?', [$id]);
+            $this->db->commit();
+        } catch (Exception $e) {
+            $this->db->rollback();
+            $this->flash('error', 'Could not remove the PO: ' . $e->getMessage());
+            $this->redirect('?page=purchaseorders&action=show&id=' . $id);
+            return;
+        }
+
+        foreach ($docs as $doc) {
+            $rel = str_replace(['\\', '..'], ['/', ''], (string) ($doc['stored_path'] ?? ''));
+            if ($rel === '' || !str_starts_with($rel, 'po_docs/') || !defined('UPLOAD_PATH')) {
+                continue;
+            }
+            $abs = rtrim(UPLOAD_PATH, '/\\') . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel);
+            if (is_file($abs)) {
+                @unlink($abs);
+            }
+        }
+
+        $this->logActivity('delete_po', 'purchase_orders', $id, 'Removed PO-000077 and PAY-001188');
+        self::clearDashboardCache((int) ($po['warehouse_id'] ?? 0));
+        require_once __DIR__ . '/../models/Party.php';
+        Party::clearBalanceListCache();
+        $this->flash('success', 'PO-000077 and PAY-001188 are removed. The bank amount is back on the account. You can create the PO again.');
+        $this->redirect('?page=purchaseorders');
+    }
+
     // ─── Cancel PO ────────────────────────────────────────────────────────────
     public function cancel(): void {
         Auth::authorize('purchases', 'delete');
@@ -1016,7 +1247,15 @@ class PurchaseOrderController extends BaseController {
         }
         $id = $this->inputInt('id');
         $po = $this->db->fetchOne("SELECT * FROM purchase_orders WHERE id = ?", [$id]);
+        $releasedPayIds = [];
         if ($po && $po['status'] !== 'converted') {
+            $releasedPayIds = array_map('intval', array_column(
+                $this->db->fetchAll(
+                    "SELECT id FROM payments WHERE ref_type = 'purchase_order' AND ref_id = ?",
+                    [$id]
+                ),
+                'id'
+            ));
             $this->db->beginTransaction();
             try {
                 $released = $this->releasePoPrepaidPayments($id);
@@ -1028,6 +1267,10 @@ class PurchaseOrderController extends BaseController {
                 );
                 
                 $this->db->commit();
+                require_once __DIR__ . '/../services/PurchaseJournal.php';
+                foreach ($releasedPayIds as $releasedPayId) {
+                    PurchaseJournal::paymentSaved($this->db, $releasedPayId);
+                }
                 self::clearDashboardCache((int) ($po['warehouse_id'] ?? 0));
                 require_once __DIR__ . '/../models/Party.php';
                 Party::clearBalanceListCache();
@@ -1101,6 +1344,8 @@ class PurchaseOrderController extends BaseController {
 
         $warehouses = self::getWarehouses();
         $accounts   = self::getAccounts();
+        $poLinkedPayments = $this->listPoAdvancePayments((int) $po['id'], (int) ($po['warehouse_id'] ?? 0));
+        $poAdvanceEditable = $this->poAdvancePaymentsEditable($po);
         $pageTitle  = 'Edit: ' . $po['po_no'];
         $page       = 'purchaseorders';
         $skipListAssets = true; // edit uses neither DataTables nor Select2
@@ -1152,29 +1397,49 @@ class PurchaseOrderController extends BaseController {
         $status          = $this->resolvePoStatus($paidKwd, $totalKwd);
 
         $newAccountId = $this->inputInt('account_id') ?: null;
-        if ($paidKwd > 0 && !$newAccountId) {
-            $this->flash('error', 'Please select an account for the paid amount.');
-            $this->redirect('?page=purchaseorders&action=edit&id=' . $id);
-            return;
-        }
 
         // Account handling: detect change in paid amount and deduct/refund accordingly
         $oldPaidKwd  = (float)$po['paid_kwd'];
         $oldAccountId = (int)($po['account_id'] ?? 0);
         $paidDiff = round($paidKwd - $oldPaidKwd, 3);
 
-        $poPayOnFile = $this->db->fetchOne(
-            "SELECT id FROM payments
+        Payment::ensureTtChargeSchema($this->db);
+        $linkedPays = $this->db->fetchAll(
+            "SELECT id, amount, account_id, COALESCE(tt_charge_kwd, 0) AS tt_charge_kwd FROM payments
              WHERE ref_type = 'purchase_order' AND ref_id = ? AND status = 'active'
-             LIMIT 1",
+             ORDER BY id ASC",
             [$id]
         );
-        if ($poPayOnFile && ($paidDiff != 0.0 || $newAccountId !== $oldAccountId)) {
+        $unlockPo = (string) ($po['po_no'] ?? '') === Payment::UNLOCK_PO_ADVANCE_NO;
+        $advanceEditable = $linkedPays && $this->poAdvancePaymentsEditable($po);
+        $syncPays = $linkedPays && ($unlockPo || $advanceEditable);
+        $oldTotalKwd = $this->poTotalKwd($po);
+        $wasFullyPaid = $oldPaidKwd > 0.001
+            && abs($oldPaidKwd - $oldTotalKwd) <= $this->poPaidTolerance(max($oldTotalKwd, 0.001));
+        if ($syncPays && $wasFullyPaid && abs($paidKwd - $oldPaidKwd) <= 0.001 && abs($totalKwd - $oldTotalKwd) > 0.001) {
+            $paidKwd = $totalKwd;
+            $paidDiff = round($paidKwd - $oldPaidKwd, 3);
+            $status = $this->resolvePoStatus($paidKwd, $totalKwd);
+        }
+        if ($syncPays && $paidKwd > 0 && !$newAccountId) {
+            $newAccountId = $oldAccountId > 0 ? $oldAccountId : (int) ($linkedPays[0]['account_id'] ?? 0);
+            $newAccountId = $newAccountId > 0 ? $newAccountId : null;
+        }
+        if ($paidKwd > 0 && !$newAccountId) {
+            $this->flash('error', 'Please select an account for the paid amount.');
+            $this->redirect('?page=purchaseorders&action=edit&id=' . $id);
+            return;
+        }
+        if ($linkedPays && ($paidDiff != 0.0 || (int) $newAccountId !== $oldAccountId) && !$syncPays) {
             $this->flash(
                 'error',
-                'This PO already has a posted payment. Amount Paid and account cannot be changed. '
-                . 'Cancel the PO to leave the amount as supplier credit (bank is not restored), then create a new PO if needed.'
+                'This purchase order already has a posted Payment Out. Amount Paid and account stay as they are once the goods are received or the order is on a purchase invoice.'
             );
+            $this->redirect('?page=purchaseorders&action=edit&id=' . $id);
+            return;
+        }
+        if ($syncPays && $paidKwd <= 0) {
+            $this->flash('error', 'Enter the Amount Paid. This purchase order already has a bank transfer, so paid cannot be saved as zero.');
             $this->redirect('?page=purchaseorders&action=edit&id=' . $id);
             return;
         }
@@ -1200,8 +1465,15 @@ class PurchaseOrderController extends BaseController {
                 ]
             );
 
-            if ($poPayOnFile) {
-                // Posted PAY rows are immutable — do not delete/recreate on item or header edits.
+            if ($syncPays && ($paidDiff != 0.0 || (int) $newAccountId !== $oldAccountId)) {
+                $this->syncUnlockedPoPayments(
+                    $linkedPays,
+                    $paidKwd,
+                    (int) $newAccountId,
+                    (string) ($this->input('date') ?: $po['date'])
+                );
+            } elseif ($linkedPays) {
+                // Lines can change while the posted receipt stays. Amount changes take the branch above.
             } else {
             // Adjust account balances if paid amount changed
             if ($paidDiff != 0) {
@@ -1214,6 +1486,11 @@ class PurchaseOrderController extends BaseController {
                 }
                 // Apply new deduction
                 if ($newAccountId && $paidKwd > 0) {
+                    (new Payment())->assertCanDebit(
+                        (int) $newAccountId,
+                        (float) $paidKwd,
+                        (int) $newAccountId !== (int) $oldAccountId
+                    );
                     $this->db->execute(
                         "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?",
                         [$paidKwd, $newAccountId]
@@ -1227,6 +1504,7 @@ class PurchaseOrderController extends BaseController {
                         [$paidKwd, $oldAccountId]
                     );
                 }
+                (new Payment())->assertCanDebit((int) $newAccountId, (float) $paidKwd, true);
                 $this->db->execute(
                     "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?",
                     [$paidKwd, $newAccountId]
@@ -1265,6 +1543,8 @@ class PurchaseOrderController extends BaseController {
             }
 
             $this->db->commit();
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::poPaymentsSaved($this->db, $id);
             $this->logActivity('edit_po', 'purchase_orders', $id, "Edited {$po['po_no']}");
             $this->flash('success', "PO {$po['po_no']} updated.");
             $this->redirect('?page=purchaseorders&action=show&id=' . $id);
@@ -1378,11 +1658,62 @@ class PurchaseOrderController extends BaseController {
 
         // ─── Helpers ──────────────────────────────────────────────────────────────
     /**
-     * Posted PO lines. AED/USD may have blank KWD (filled at TT). Local KWD requires a price.
+     * PO-000077: move the bank by the real payment rows, then store the new paid total.
+     * One payment takes the full amount. Extra rows keep their amount; the latest row absorbs the difference.
      *
-     * @return list<array<string, mixed>>
+     * @param list<array<string,mixed>> $linkedPays
      */
-    private function collectPostedPoItems(string $currency, string $redirectUrl): array {
+    private function syncUnlockedPoPayments(array $linkedPays, float $paidKwd, int $newAccountId, string $date): void {
+        foreach ($linkedPays as $pay) {
+            $amt = round((float) ($pay['amount'] ?? 0), 3);
+            $charge = round(max(0, (float) ($pay['tt_charge_kwd'] ?? 0)), 3);
+            $cash = round($amt + $charge, 3);
+            $acc = (int) ($pay['account_id'] ?? 0);
+            if ($acc > 0 && $cash > 0.0005) {
+                $this->db->execute(
+                    "UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?",
+                    [$cash, $acc]
+                );
+            }
+        }
+
+        $count = count($linkedPays);
+        $lastIdx = $count - 1;
+        $running = 0.0;
+        foreach ($linkedPays as $i => $pay) {
+            $payId = (int) $pay['id'];
+            $amt = round((float) ($pay['amount'] ?? 0), 3);
+            if ($count === 1) {
+                $amt = $paidKwd;
+            } elseif ($i === $lastIdx) {
+                $amt = round($paidKwd - $running, 3);
+            } else {
+                $running = round($running + $amt, 3);
+            }
+            if ($amt <= 0) {
+                throw new Exception('Paid amount is lower than the other payments already on this PO.');
+            }
+            $acc = $count === 1 ? $newAccountId : (int) ($pay['account_id'] ?? 0);
+            if ($i === $lastIdx && $newAccountId > 0) {
+                $acc = $newAccountId;
+            }
+            $charge = round(max(0, (float) ($pay['tt_charge_kwd'] ?? 0)), 3);
+            $cash = round($amt + $charge, 3);
+            $this->db->execute(
+                "UPDATE payments SET amount = ?, account_id = ?, date = ? WHERE id = ?",
+                [$amt, $acc > 0 ? $acc : null, $date, $payId]
+            );
+            if ($acc > 0 && $cash > 0.0005) {
+                (new Payment())->assertCanDebit($acc, $cash, false);
+                $this->db->execute(
+                    "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?",
+                    [$cash, $acc]
+                );
+            }
+        }
+    }
+
+    private function collectPostedPoItems(string $currency, string $redirectUrl, bool $lockLineKwd = false): array {
         $rawItems = $_POST['items'] ?? [];
         $items    = [];
         foreach ($rawItems as $row) {
@@ -1399,7 +1730,20 @@ class PurchaseOrderController extends BaseController {
                 $kwdTotal = round($kwdPrice * $qty, 3);
             }
             $foreignPrice = round((float) ($row['foreign_price'] ?? 0), 3);
-            $foreignTotal = round($foreignPrice * $qty, 3);
+            $foreignTotalTyped = round((float) ($row['foreign_total'] ?? 0), 3);
+            if ($foreignTotalTyped > 0.0005) {
+                // The amount transferred on this line is what the order saves.
+                $foreignTotal = $foreignTotalTyped;
+                if ($foreignPrice <= 0.0005 && $qty > 0) {
+                    $foreignPrice = round($foreignTotal / $qty, 3);
+                }
+            } else {
+                $foreignTotal = round($foreignPrice * $qty, 3);
+            }
+            if ($lockLineKwd) {
+                $kwdPrice = 0;
+                $kwdTotal = 0;
+            }
             $items[] = [
                 'item_id'            => (int) $row['item_id'],
                 'quantity'           => $qty,
@@ -1417,11 +1761,11 @@ class PurchaseOrderController extends BaseController {
 
         $isForeign = $currency !== 'KWD';
         foreach ($items as $it) {
-            if ($isForeign && $it['unit_price_foreign'] <= 0.001) {
-                $this->flash('error', 'Enter the supplier foreign price on every line. Leave KWD blank — it is filled when you pay the bank TT.');
+            if (($isForeign || $lockLineKwd) && $it['unit_price_foreign'] <= 0.001) {
+                $this->flash('error', 'Enter the supplier price on every line. Unit and Total (KWD) are filled when the bank payment is saved.');
                 $this->redirect($redirectUrl);
             }
-            if (!$isForeign && $it['total_kwd'] <= 0.001) {
+            if (!$isForeign && !$lockLineKwd && $it['total_kwd'] <= 0.001) {
                 $this->flash('error', 'Enter the KWD price on every line.');
                 $this->redirect($redirectUrl);
             }

@@ -1,7 +1,6 @@
 <?php
 
 require_once __DIR__ . '/../../config/app.php';
-require_once __DIR__ . '/../../config/database.php';
 
 /**
  * Auth Helper
@@ -60,7 +59,7 @@ class Auth {
 
     // Login - returns true on success, string error on failure
     public static function login(string $email, string $password): bool|string {
-        $db   = Database::getInstance();
+        $db   = self::db();
         $user = $db->fetchOne("SELECT * FROM users WHERE email = ? AND is_active = 1", [$email]);
 
         if (!$user) {
@@ -109,7 +108,7 @@ class Auth {
             return;
         }
         try {
-            $db = Database::getInstance();
+            $db = self::db();
             $perms = $db->fetchAll(
                 "SELECT module, can_view, can_add, can_edit, can_delete
                  FROM permissions
@@ -266,6 +265,26 @@ class Auth {
         return in_array(self::role(), ['cashier', 'viewer'], true);
     }
 
+    /** Supplier-only / freight — hidden from salesman on every picker, list, and search. */
+    public static function isSupplierHiddenType(string $partyType): bool {
+        return in_array($partyType, ['supplier', 'freight_forwarder'], true);
+    }
+
+    /** Directory / reports: admin always; manager via `suppliers`; salesman never. */
+    public static function canBrowseSuppliers(): bool {
+        return !self::isSalesFloor() && self::can('suppliers', 'view');
+    }
+
+    /** Only admin may take Payment In from a supplier or freight vendor. */
+    public static function canReceiveFromSupplier(): bool {
+        return self::isAdmin();
+    }
+
+    /** Only admin may raise a sale invoice (or sale return) to a supplier-only party. */
+    public static function canInvoiceSupplier(): bool {
+        return self::isAdmin();
+    }
+
     // Check specific permission
     public static function can(string $module, string $action = 'view'): bool {
         if (self::isAdmin()) return true; // admin can do everything
@@ -283,6 +302,9 @@ class Auth {
      * Party autocomplete type. Salesman may only search customers (not suppliers / freight).
      */
     public static function sanitizePartySearchType(string $type): string {
+        if (self::isSalesFloor()) {
+            return 'customer';
+        }
         if (in_array($type, ['supplier', 'freight_forwarder'], true) && !self::can('suppliers', 'view')) {
             return 'customer';
         }
@@ -292,7 +314,14 @@ class Auth {
         if ($type === 'purchase' && !self::can('purchases', 'view')) {
             return 'customer';
         }
-        if (in_array($type, ['payment_out', 'payment_out'], true) && !self::can('payments_out', 'view')) {
+        if ($type === 'payment_out' && !self::can('payments_out', 'view')) {
+            return 'customer';
+        }
+        if ($type === 'payment_in' && !self::canReceiveFromSupplier()) {
+            return 'customer';
+        }
+        // Sale invoice picker: admin may also match supplier names. Everyone else stays on customers.
+        if ($type === 'sale' && !self::canInvoiceSupplier()) {
             return 'customer';
         }
         return $type;
@@ -398,7 +427,7 @@ class Auth {
             return true;
         }
         try {
-            $db = Database::getInstance();
+            $db = self::db();
             $wh = $db->fetchOne(
                 'SELECT id, name FROM warehouses WHERE is_active = 1 ORDER BY (id = 1) DESC, id ASC LIMIT 1'
             );
@@ -442,7 +471,7 @@ class Auth {
         }
 
         try {
-            $db = Database::getInstance();
+            $db = self::db();
             $wh = $db->fetchOne(
                 'SELECT id, name, is_active FROM warehouses WHERE id = ?',
                 [$id]
@@ -459,6 +488,12 @@ class Auth {
 
         $_SESSION['warehouse_is_active'] = 1;
         $_SESSION['warehouse_verified_at'] = time();
+    }
+
+    /** Open the database only when a query is actually needed (login form GET skips this). */
+    private static function db() {
+        require_once __DIR__ . '/../../config/database.php';
+        return Database::getInstance();
     }
 
     /** Release session lock early so parallel tabs/AJAX are not serialized. */

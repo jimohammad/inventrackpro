@@ -87,7 +87,7 @@ class ReturnController extends BaseController {
     }
 
     /**
-     * Accept phone IMEI (13 or 15–18 digits) or tablet serial (8–20 alnum with a letter).
+     * Accept phone IMEI (13 or 15–18 digits) or tablet/headphone serial (11–20 letters/numbers).
      */
     private function validateScannedImei(string $imei): ?string {
         $imei = ImeiFormat::normalize($imei);
@@ -97,7 +97,7 @@ class ReturnController extends BaseController {
         if (ImeiFormat::isPlausible($imei)) {
             return null;
         }
-        return 'Not a phone IMEI (13 or 15–18 digits) or tablet serial (11–20 letters/numbers).';
+        return 'Not a phone IMEI (13 or 15–18 digits) or tablet/headphone serial (11–20 letters/numbers).';
     }
 
     /**
@@ -592,6 +592,20 @@ class ReturnController extends BaseController {
                 return;
             }
 
+            $returnParty = $db->fetchOne('SELECT id, type, is_active FROM parties WHERE id = ?', [$partyId]);
+            if (!$returnParty) {
+                $this->redirectReturnCreateWithDraft('error', 'Customer does not exist.');
+                return;
+            }
+            $returnTypes = ['customer', 'both'];
+            if (Auth::canInvoiceSupplier()) {
+                $returnTypes[] = 'supplier';
+            }
+            if (!in_array((string) ($returnParty['type'] ?? ''), $returnTypes, true)) {
+                $this->redirectReturnCreateWithDraft('error', 'Selected party is not allowed on a sale return.');
+                return;
+            }
+
             $imeiErr = $this->validateReturnLineImeis($items, 'sale', $refId);
             if ($imeiErr !== null) {
                 $this->redirectReturnCreateWithDraft('error', $imeiErr);
@@ -608,6 +622,8 @@ class ReturnController extends BaseController {
             ]);
 
             if ($result['success']) {
+                require_once __DIR__ . '/../services/SalesJournal.php';
+                SalesJournal::returnSaved($db, (int) $result['id']);
                 self::clearDashboardCache($warehouseId);
                 $this->logActivity('create_return', 'returns', $result['id'], $result['return_no']);
                 $this->flash('success', "Return {$result['return_no']} saved.");
@@ -780,6 +796,8 @@ class ReturnController extends BaseController {
             ]);
 
             if ($result['success']) {
+                require_once __DIR__ . '/../services/PurchaseJournal.php';
+                PurchaseJournal::returnSaved(Database::getInstance(), (int) $result['id']);
                 self::clearDashboardCache($warehouseId);
                 $this->logActivity('create_purchase_return', 'returns', $result['id'], $result['return_no']);
                 $this->flash('success', "Purchase return {$result['return_no']} saved.");
@@ -1015,7 +1033,7 @@ class ReturnController extends BaseController {
 
             if ($row['status'] !== 'sold') {
                 $statusMsg = match ($row['status']) {
-                    'in_stock', 'returned' => 'IMEI is already in stock — it may have been returned already.',
+                    'in_stock', 'returned' => 'IMEI is already in stock.',
                     'transferred'          => 'IMEI was returned to supplier and cannot be received as a sale return.',
                     'dumped'               => 'IMEI was dumped (party credited). Void the dump first, or do not use a sale return.',
                     'defective'            => 'IMEI is on a warranty replacement and cannot be sale-returned.',
@@ -1169,6 +1187,13 @@ class ReturnController extends BaseController {
 
             $result = $this->returnModel->cancel($id);
             if ($result['success']) {
+                if (($return['type'] ?? '') === 'purchase_return') {
+                    require_once __DIR__ . '/../services/PurchaseJournal.php';
+                    PurchaseJournal::returnCancelled(Database::getInstance(), $id);
+                } else {
+                    require_once __DIR__ . '/../services/SalesJournal.php';
+                    SalesJournal::returnCancelled(Database::getInstance(), $id);
+                }
                 self::clearDashboardCache((int) ($return['warehouse_id'] ?? 0));
                 $this->logActivity('cancel_return', 'returns', $id, $return['return_no'] ?? null);
                 $this->flash('success', 'Return ' . ($return['return_no'] ?? '') . ' voided.');
@@ -1362,15 +1387,12 @@ class ReturnController extends BaseController {
                                 [$retItemId]
                             );
                             foreach ($imeiRows as $imeiRow) {
-                                $imeiAff = $db->execute(
-                                    "UPDATE imei_records
-                                     SET status = 'sold', sale_id = ?, warehouse_id = ?
-                                     WHERE id = ? AND status IN ('in_stock','returned')",
-                                    [!empty($return['ref_id']) ? (int)$return['ref_id'] : null, $warehouseId, (int)$imeiRow['id']]
+                                $this->returnModel->restoreReturnedImeiToSold(
+                                    (int) $imeiRow['id'],
+                                    $warehouseId,
+                                    (int) ($return['ref_id'] ?? 0),
+                                    'edit'
                                 );
-                                if ($imeiAff === 0) {
-                                    throw new Exception("Unable to restore IMEI {$imeiRow['imei']} to sold state.");
-                                }
                             }
                             $db->execute("DELETE FROM return_item_imei WHERE return_item_id = ?", [$retItemId]);
                         }
@@ -1512,15 +1534,12 @@ class ReturnController extends BaseController {
                                 if (in_array($imeiText, $postedImeis, true)) {
                                     continue;
                                 }
-                                $soldAff = $db->execute(
-                                    "UPDATE imei_records
-                                     SET status='sold', sale_id=?, warehouse_id=?
-                                     WHERE id=? AND status IN ('in_stock','returned')",
-                                    [!empty($return['ref_id']) ? (int)$return['ref_id'] : null, $warehouseId, (int)$imeiId]
+                                $this->returnModel->restoreReturnedImeiToSold(
+                                    (int) $imeiId,
+                                    $warehouseId,
+                                    (int) ($return['ref_id'] ?? 0),
+                                    'edit'
                                 );
-                                if ($soldAff === 0) {
-                                    throw new Exception("Unable to restore IMEI {$imeiText} to sold state.");
-                                }
                                 $db->execute(
                                     "DELETE FROM return_item_imei WHERE return_item_id = ? AND imei_id = ?",
                                     [$retItemId, (int)$imeiId]
@@ -1630,6 +1649,8 @@ class ReturnController extends BaseController {
 
             $db->commit();
             unset($_SESSION['return_edit_nonce'][$id]);
+            require_once __DIR__ . '/../services/SalesJournal.php';
+            SalesJournal::returnSaved($db, $id);
             $this->logActivity('edit_return', 'returns', $id, "Edited {$return['return_no']}");
             $this->flash('success', "Return {$return['return_no']} updated.");
         } catch (\Exception $e) {

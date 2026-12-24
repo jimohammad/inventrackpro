@@ -159,6 +159,12 @@ class PurchaseController extends BaseController {
             $this->redirect('?page=purchases&action=create');
             return;
         }
+        $postedParty = $db->fetchOne('SELECT type FROM parties WHERE id = ?', [$partyId]);
+        if (Auth::isSalesFloor() && Auth::isSupplierHiddenType((string) ($postedParty['type'] ?? ''))) {
+            $this->flash('error', 'Please select a customer.');
+            $this->redirect('?page=purchases&action=create');
+            return;
+        }
 
         // Serials are optional on new purchase; scan from the invoice after save.
         // If any IMEIs were entered on this form, still reject bad format.
@@ -253,6 +259,9 @@ class PurchaseController extends BaseController {
                 'cash'
             );
 
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::purchaseSaved($db, (int) $purchaseId);
+            PurchaseJournal::purchasePaymentsSaved($db, (int) $purchaseId);
             $this->logActivity('create_purchase', 'purchases', $purchaseId, $invoiceNo);
             self::clearDashboardCache((int) $warehouseId);
             if ($pendingImeiScan) {
@@ -380,7 +389,7 @@ class PurchaseController extends BaseController {
 
         $db = Database::getInstance();
         $party = $db->fetchOne(
-            "SELECT id, name FROM parties WHERE id = ? AND is_active = 1",
+            "SELECT id, name FROM parties WHERE id = ?",
             [$partyId]
         );
         if (!$party) {
@@ -446,6 +455,8 @@ class PurchaseController extends BaseController {
                 'cash'
             );
 
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::purchaseSaved(Database::getInstance(), (int) $purchaseId);
             $this->logActivity('import_sale_invoice', 'purchases', $purchaseId,
                 $invoiceNo . ' from ' . $sourceNo);
             self::clearDashboardCache($warehouseId);
@@ -632,6 +643,8 @@ class PurchaseController extends BaseController {
         try {
             $result    = $this->purchaseModel->cancelWithReversals($id, (int) Auth::warehouseId());
             $invoiceNo = $result['invoice_no'];
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::purchaseCancelled(Database::getInstance(), $id);
             $this->logActivity('cancel_purchase', 'purchases', $id, 'Cancelled ' . $invoiceNo);
             self::clearDashboardCache(Auth::warehouseId());
             $msg = 'Purchase ' . $invoiceNo . ' cancelled successfully.';
@@ -676,6 +689,8 @@ class PurchaseController extends BaseController {
 
         try {
             $result = $this->purchaseModel->reverseToPoWithReversals($id, (int) Auth::warehouseId());
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::purchaseCancelled(Database::getInstance(), $id);
             $this->logActivity(
                 'reverse_purchase_to_po',
                 'purchases',
@@ -1103,6 +1118,8 @@ class PurchaseController extends BaseController {
             return;
         }
 
+        require_once __DIR__ . '/../services/PurchaseJournal.php';
+        PurchaseJournal::purchaseSaved(Database::getInstance(), $id);
         $this->logActivity('edit_purchase', 'purchases', $id, "Edited {$purchase['invoice_no']}: items/prices updated");
         self::clearDashboardCache((int) ($purchase['warehouse_id'] ?? 0));
         $this->flash('success', "Purchase {$purchase['invoice_no']} updated.");
@@ -1473,7 +1490,7 @@ class PurchaseController extends BaseController {
                     continue;
                 }
                 if (!ImeiFormat::isPlausible($imei)) {
-                    $skipped[] = ['imei' => $imei, 'reason' => 'Not a phone IMEI or tablet serial'];
+                    $skipped[] = ['imei' => $imei, 'reason' => 'Not a phone IMEI or tablet/headphone serial'];
                     continue;
                 }
                 if (isset($seen[$imei])) {

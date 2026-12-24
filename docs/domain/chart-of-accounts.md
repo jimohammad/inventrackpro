@@ -40,3 +40,4 @@
 - **2026-12-23:** Step 2.1 journal added. Chart mapping still does not change balances.
 - **2026-12-23:** Step 2.2 sales-side journal posting added. Shop balances stay on the old screens.
 - **2026-12-24:** Step 2.3 purchase and import journal posting added. Chart mapping still does not change balances.
+- **2026-12-24:** Step 2.4 cash-book journal posting added. Chart mapping still does not change balances.

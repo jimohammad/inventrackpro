@@ -3,7 +3,7 @@
 ## Decisions
 
 - The journal is an **admin shadow book**. Daily sales, payments, cash cards, and party balances stay as they are.
-- Step 2.1 added the empty journal. Step 2.2 writes new sales-side documents. Step 2.3 writes new purchases, PO advances, import receive, freight, packing, and supplier payments.
+- Step 2.1 added the empty journal. Step 2.2 writes new sales-side documents. Step 2.3 writes new purchases, PO advances, import receive, freight, packing, and supplier payments. Step 2.4 writes new expenses, cash-card transfers, and Adjust balance.
 - `journal_mode` is `shadow` by default. `off` stops writing. `live` is reserved and is not offered yet.
 - Partner profit is not a shop feature in this work. If landed stock already includes a partner slice, the journal credits 2130 only so the entry still balances. Daily partner screens stay as they are. Decision D5 stays open.
 - Dump credit follows the current shop rule: credit the party, do not restock. Decision D12 stays open for the auditor.
@@ -31,7 +31,12 @@
 - A purchase return posts Dr supplier / Cr inventory.
 - Goods in transit (1420) and exchange difference (7100) wait. Stock appears on receive, and PO KWD is already the bank amount.
 - Older documents stay out of the journal until they are edited, cancelled, or voided. An older paid PO received later may not clear 1500 until that advance is edited and journaled.
-- Expenses and cash transfers wait for later steps.
+- An expense posts Dr the category expense account / Cr the cash or bank card.
+- A transfer between cash cards posts Dr the receiving card / Cr the sending card. No profit or expense.
+- This shop has no separate KNET settlement screen. A KNET receipt already posts to the KNET card. Moving that money to the bank is a transfer. A KNET commission saved as an expense posts to 6510.
+- Adjust balance posts to 6800 Cash over / short. Add cash: Dr the card / Cr 6800. Subtract cash: Dr 6800 / Cr the card. The Accounts form stays as it is. Reason stays optional.
+- Older expenses, transfers, and adjustments stay out until they are edited or deleted.
+- Journal cash will not yet equal the Accounts screen. Opening balances and older cash movements are not in the journal. Step 2.5 is the later books-versus-operations check.
 
 ## Code map
 
@@ -40,7 +45,8 @@
 | Tables, balance check, post, reverse | `app/services/PostingService.php` |
 | Sales-side hooks | `app/services/SalesJournal.php` |
 | Purchase and import hooks | `app/services/PurchaseJournal.php` |
-| Shop saves | `SalesController`, `PaymentController`, `DiscountController`, `ReturnController`, `DumpController`, `PurchaseController`, `PurchaseOrderController`, `LandedCostController`, `api/v1/sales.php` |
+| Cash-book hooks | `app/services/CashJournal.php` |
+| Shop saves | `SalesController`, `PaymentController`, `DiscountController`, `ReturnController`, `DumpController`, `PurchaseController`, `PurchaseOrderController`, `LandedCostController`, `ExpenseController`, `AccountController`, `api/v1/sales.php` |
 | Admin screens | `JournalController`, `app/views/journal/` |
 | Nav | Finance → **Journal** (`?page=journal`) |
 | Mode | Settings → Journal mode (`journal_mode`, default `shadow`) |
@@ -55,9 +61,11 @@
 6. Cancel or edit that sale. The old journal entry is reversed; a changed sale gets a new entry.
 7. Save a new purchase or receive a shipment. Journal shows a purchase entry whose debit total equals credit total. Purchase screens, cash cards, stock, and party Due stay the same.
 8. Pay a supplier or a PO. Journal shows Payment Out. Cash cards and party Due stay on the old screens.
+9. Save a new expense, transfer, or Adjust balance. Journal shows that entry with debit equal to credit. Accounts balances stay the same.
 
 ## History
 
 - **2026-12-23:** Step 2.1 journal tables, posting engine, and admin Journal screen. No sale posting yet.
 - **2026-12-23:** Step 2.2 shadow posting for new sales, customer receipts, discounts, sale returns, and dump credits.
 - **2026-12-24:** Step 2.3 shadow posting for purchases, PO advances, import receive, freight, packing, supplier payments, and purchase returns. Shop balances stay on the old screens.
+- **2026-12-24:** Step 2.4 shadow posting for expenses, cash-card transfers, and Adjust balance. Accounts screens stay as they are.

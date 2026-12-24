@@ -34,13 +34,13 @@ $modeLabel = [
 
     <div class="jnl-ok">
         Mode: <?= htmlspecialchars($modeLabel[$mode] ?? $mode) ?>.
-        New sales, receipts, purchases, supplier payments, discounts, returns, and dump credits write here. Old reports stay.
+        New sales, receipts, purchases, supplier payments, expenses, transfers, discounts, returns, and dump credits write here. Old reports stay.
     </div>
 
     <p class="jnl-note">
         Each entry has two equal sides. Debit is the left side. Credit is the right side.
         A saved entry is never edited. A correction is a reverse entry.
-        Step 2.3 writes new sales and purchase documents. Older invoices stay out until they are edited. Daily work stays on the old screens.
+        Step 2.4 writes new sales, purchase, and cash-book documents. Older invoices stay out until they are edited. Daily work stays on the old screens.
     </p>
 
     <?php if (!empty($errors)): ?>

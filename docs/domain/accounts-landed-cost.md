@@ -13,7 +13,7 @@
 
 - Use `AccountBalanceService` for reconciliation logic — do not duplicate formulas.
 - Chart of accounts (`chart_of_accounts`, `coa_id` maps) is a reporting layer only. See [chart-of-accounts.md](chart-of-accounts.md). Cash card balances stay on `AccountBalanceService`.
-- Shadow journal (`journal_entries` / `journal_lines`) is admin-only. See [journal.md](journal.md). It does not change cash card balances. Step 2.3 writes purchase, freight, and packing entries from the same shop saves.
+- Shadow journal (`journal_entries` / `journal_lines`) is admin-only. See [journal.md](journal.md). It does not change cash card balances. Step 2.3 writes purchase, freight, and packing entries from the same shop saves. Step 2.4 writes expenses, transfers, and Adjust balance.
 - `payment_type = 'in'` increases account; `out` decreases by the supplier amount plus `tt_charge_kwd` (overseas TT bank fee, normally 5 KWD). The bank ledger, account statement, and day book show that fee as its own **Bank charge** line. The supplier and the purchase order stay on the transfer amount only. **Mark as Paid** on a purchase order uses the same fee when the chosen account is a bank.
 - PO advance: active `purchase_order` payment counts toward account outflow even if the PO is later cancelled (bank is not restored). Recalculate unlinks leftover rows to unallocated `purchase` credit (`ref_id = 0`) instead of voiding them.
 - Cancelled **purchase invoices** still void linked PAY and restore cash (Purchase cancel). Do not treat cancelled PO the same way.

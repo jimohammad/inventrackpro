@@ -15,7 +15,14 @@ class AccountController extends BaseController {
         AccountLedgerLoader::retireCashCustodyModule($db);
         AccountLedgerLoader::renameKnetWarbaAccount($db);
         self::clearAccountsCache();
-        $accounts = self::getAccounts();
+        require_once __DIR__ . '/../services/ChartOfAccounts.php';
+        $coaReady = ChartOfAccounts::ensureReady($db);
+        $coaMoneyChoices = ($coaReady && Auth::isAdmin()) ? ChartOfAccounts::moneyAccountChoices($db) : [];
+        $accountCards = self::getAccounts(true);
+        $accounts = array_values(array_filter(
+            $accountCards,
+            static fn(array $row): bool => (int) ($row['is_active'] ?? 1) === 1
+        ));
 
         $transferDefaultFromId = defined('TRANSFER_DEFAULT_FROM_ACCOUNT_ID')
             ? (int) TRANSFER_DEFAULT_FROM_ACCOUNT_ID : 0;
@@ -31,7 +38,11 @@ class AccountController extends BaseController {
             }
         }
 
-        // Recent transfers
+        // Transfer history — current month unless a month or date is chosen
+        $trfWindow = $this->ledgerWindow('trf_date', 'trf_month');
+        $trfDate = $trfWindow['date'];
+        $trfMonth = $trfWindow['month'];
+        $trfRangeLabel = $trfWindow['label'];
         $transfers = $db->fetchAll(
             "SELECT t.*,
                     fa.name as from_name, fa.type as from_type,
@@ -41,14 +52,22 @@ class AccountController extends BaseController {
              JOIN accounts fa ON fa.id = t.from_account_id
              JOIN accounts ta ON ta.id = t.to_account_id
              LEFT JOIN users u ON u.id = t.created_by
-             ORDER BY t.created_at DESC
-             LIMIT 50"
+             WHERE t.date >= ? AND t.date < ?
+             ORDER BY t.date DESC, t.id DESC
+             LIMIT 2000",
+            [$trfWindow['start'], $trfWindow['end']]
         );
 
         // Account transaction ledger
         $selectedAccountId = (int)($this->input('account_id', 0, 'get'));
         $selectedAccount   = null;
         $accountTxns       = [];
+        $txnWindow         = $this->ledgerWindow('txn_date', 'txn_month');
+        $txnDate           = $txnWindow['date'];
+        $txnMonth          = $txnWindow['month'];
+        $txnRangeLabel     = $txnWindow['label'];
+        $txnRangeStart     = $txnWindow['start'];
+        $txnRangeEnd       = $txnWindow['end'];
 
         // One-time token to prevent double-submit transfers
         $_SESSION['account_transfer_nonce'] = bin2hex(random_bytes(16));
@@ -100,6 +119,8 @@ class AccountController extends BaseController {
         if ($selectedAccountId) {
             $selectedAccount = $db->fetchOne("SELECT * FROM accounts WHERE id = ?", [$selectedAccountId]);
             if ($selectedAccount) {
+                AccountBalanceService::ensurePaymentCashColumns($db);
+                $txnRange = [$txnRangeStart, $txnRangeEnd];
                 // Payments linked to this account (same active/cancelled-ref rules as AccountBalanceService)
                 $payLedgerWhere = AccountBalanceService::sqlPaymentLedgerWhere('p');
                 $payments = $db->fetchAll(
@@ -109,30 +130,49 @@ class AccountController extends BaseController {
                             CONCAT(UPPER(p.ref_type), ' / ', UPPER(p.payment_type)) as note,
                             COALESCE(pa.name, '—') as party,
                             po_adv.po_no as invoice_ref,
-                            p.ref_type as pay_ref_type
+                            p.ref_type as pay_ref_type,
+                            po_adv.status as po_status,
+                            COALESCE(p.tt_charge_kwd, 0) as tt_charge
                      FROM payments p
                      LEFT JOIN parties pa ON pa.id = p.party_id
                      LEFT JOIN purchase_orders po_adv
                             ON po_adv.id = p.ref_id AND p.ref_type = 'purchase_order'
-                     WHERE p.account_id = ? AND {$payLedgerWhere}
+                     WHERE p.account_id = ? AND p.date >= ? AND p.date < ? AND {$payLedgerWhere}
                      ORDER BY p.date DESC, p.id DESC
-                     LIMIT 200",
-                    [$selectedAccountId]
+                     LIMIT 2000",
+                    array_merge([$selectedAccountId], $txnRange)
                 );
+                $paymentRows = [];
+                foreach ($payments as $payRow) {
+                    $fee = round((float) ($payRow['tt_charge'] ?? 0), 3);
+                    unset($payRow['tt_charge']);
+                    $payRow['line_order'] = '1';
+                    $paymentRows[] = $payRow;
+                    if ($fee <= 0.0005) {
+                        continue;
+                    }
+                    $chargeRow = $payRow;
+                    $chargeRow['txn_type'] = 'bank_charge';
+                    $chargeRow['amount'] = -$fee;
+                    $chargeRow['note'] = 'TT bank charge';
+                    $chargeRow['line_order'] = '0';
+                    $paymentRows[] = $chargeRow;
+                }
+                $payments = $paymentRows;
 
                 // Expenses from this account
                 $expenses = $db->fetchAll(
                     "SELECT 'expense' as txn_type, e.id, e.expense_no as ref_no,
-                            e.date, e.amount, e.description as note,
+                            e.date, -e.amount as amount, e.description as note,
                             COALESCE(ec.name, '—') as party,
                             NULL as invoice_ref,
                             NULL as pay_ref_type
                      FROM expenses e
                      LEFT JOIN expense_categories ec ON ec.id = e.category_id
-                     WHERE e.account_id = ?
+                     WHERE e.account_id = ? AND e.date >= ? AND e.date < ?
                      ORDER BY e.date DESC, e.id DESC
-                     LIMIT 200",
-                    [$selectedAccountId]
+                     LIMIT 2000",
+                    array_merge([$selectedAccountId], $txnRange)
                 );
 
                 // Transfers involving this account
@@ -147,10 +187,11 @@ class AccountController extends BaseController {
                      FROM account_transfers t
                      JOIN accounts fa ON fa.id = t.from_account_id
                      JOIN accounts ta ON ta.id = t.to_account_id
-                     WHERE t.from_account_id = ? OR t.to_account_id = ?
+                     WHERE (t.from_account_id = ? OR t.to_account_id = ?)
+                       AND t.date >= ? AND t.date < ?
                      ORDER BY t.date DESC, t.id DESC
-                     LIMIT 200",
-                    [$selectedAccountId, $selectedAccountId, $selectedAccountId, $selectedAccountId]
+                     LIMIT 2000",
+                    array_merge([$selectedAccountId, $selectedAccountId, $selectedAccountId, $selectedAccountId], $txnRange)
                 );
 
                 // PO payouts with no active payment row (orphan / legacy only — never double-count converted POs)
@@ -165,10 +206,10 @@ class AccountController extends BaseController {
                             NULL as pay_ref_type
                      FROM purchase_orders po
                      JOIN parties p ON p.id = po.party_id
-                     WHERE po.account_id = ? AND {$poLedgerWhere}
+                     WHERE po.account_id = ? AND po.date >= ? AND po.date < ? AND {$poLedgerWhere}
                      ORDER BY po.date DESC, po.id DESC
-                     LIMIT 200",
-                    [$selectedAccountId]
+                     LIMIT 2000",
+                    array_merge([$selectedAccountId], $txnRange)
                 );
 
                 $balanceAdjustments = $db->fetchAll(
@@ -181,15 +222,24 @@ class AccountController extends BaseController {
                             NULL as invoice_ref,
                             NULL as pay_ref_type
                      FROM account_balance_adjustments aba
-                     WHERE aba.account_id = ?
+                     WHERE aba.account_id = ? AND aba.date >= ? AND aba.date < ?
                      ORDER BY aba.date DESC, aba.id DESC
-                     LIMIT 200",
-                    [$selectedAccountId]
+                     LIMIT 2000",
+                    array_merge([$selectedAccountId], $txnRange)
                 );
 
                 $accountTxns = array_merge($payments, $expenses, $txnTransfers, $poPayments, $balanceAdjustments);
-                usort($accountTxns, fn($a, $b) => strcmp($b['date'] . $b['id'], $a['date'] . $a['id']));
-                $accountTxns = array_slice($accountTxns, 0, 200);
+                usort($accountTxns, function ($a, $b) {
+                    $date = strcmp((string) ($b['date'] ?? ''), (string) ($a['date'] ?? ''));
+                    if ($date !== 0) {
+                        return $date;
+                    }
+                    $id = ((int) ($b['id'] ?? 0)) <=> ((int) ($a['id'] ?? 0));
+                    if ($id !== 0) {
+                        return $id;
+                    }
+                    return strcmp((string) ($a['line_order'] ?? '1'), (string) ($b['line_order'] ?? '1'));
+                });
             }
         }
 
@@ -260,6 +310,7 @@ class AccountController extends BaseController {
 
             $db->execute("UPDATE accounts SET current_balance = ? WHERE id = ?", [$newBalance, $accountId]);
             $db->commit();
+            $this->refreshDashboardAccounts();
 
             $breakdown = sprintf(
                 'opening=%s payments=%s out=%s expenses=%s transfers=%s adjustments=%s po_unlinked=%s voided=%d',
@@ -319,11 +370,16 @@ class AccountController extends BaseController {
             : null;
 
         $opening = round($this->inputFloat('opening_balance'), DECIMAL_PLACES);
+        $coaId   = $this->inputInt('coa_id');
 
         $db = Database::getInstance();
         try {
-            $this->insertAccountRow($db, $name, $type, $gl, $opening);
-            self::clearAccountsCache();
+            $newId = $this->insertAccountRow($db, $name, $type, $gl, $opening);
+            require_once __DIR__ . '/../services/ChartOfAccounts.php';
+            if (ChartOfAccounts::ensureReady($db) && $newId > 0) {
+                ChartOfAccounts::mapMoneyAccount($db, $newId, $coaId > 0 ? $coaId : null);
+            }
+            $this->refreshDashboardAccounts();
             $this->flash('success', 'Account created.');
         } catch (Throwable $e) {
             error_log('[ERP] Account store: ' . $e->getMessage());
@@ -335,7 +391,7 @@ class AccountController extends BaseController {
     /**
      * Insert one account row; tries simpler SQL if optional columns are missing on older DBs.
      */
-    private function insertAccountRow(Database $db, string $name, string $type, ?string $gl, float $opening): void {
+    private function insertAccountRow(Database $db, string $name, string $type, ?string $gl, float $opening): int {
         $attempts = [
             ['INSERT INTO accounts (name, type, gl_code, opening_balance, current_balance, is_active) VALUES (?,?,?,?,?,1)', [$name, $type, $gl, $opening, $opening]],
             ['INSERT INTO accounts (name, type, gl_code, opening_balance, current_balance) VALUES (?,?,?,?,?)', [$name, $type, $gl, $opening, $opening]],
@@ -347,8 +403,8 @@ class AccountController extends BaseController {
 
         foreach ($attempts as [$sql, $params]) {
             try {
-                $db->insert($sql, $params);
-                return;
+                $newId = (int) $db->insert($sql, $params);
+                return $newId > 0 ? $newId : 0;
             } catch (PDOException $e) {
                 if ((int) ($e->errorInfo[1] ?? 0) !== 1054) {
                     throw $e;
@@ -389,8 +445,8 @@ class AccountController extends BaseController {
 
         $db->beginTransaction();
         try {
-            $from = $db->fetchOne("SELECT id, name, current_balance FROM accounts WHERE id = ? FOR UPDATE", [$fromId]);
-            $to   = $db->fetchOne("SELECT id, name FROM accounts WHERE id = ? FOR UPDATE", [$toId]);
+            $from = $db->fetchOne("SELECT id, name, current_balance, COALESCE(is_active, 1) AS is_active FROM accounts WHERE id = ? FOR UPDATE", [$fromId]);
+            $to   = $db->fetchOne("SELECT id, name, COALESCE(is_active, 1) AS is_active FROM accounts WHERE id = ? FOR UPDATE", [$toId]);
 
             if (!$from) {
                 $db->rollback();
@@ -400,6 +456,12 @@ class AccountController extends BaseController {
             if (!$to) {
                 $db->rollback();
                 $this->flash('error', 'Destination account not found.');
+                $this->redirect('?page=accounts');
+            }
+            if ((int) ($from['is_active'] ?? 1) !== 1 || (int) ($to['is_active'] ?? 1) !== 1) {
+                $db->rollback();
+                $off = (int) ($from['is_active'] ?? 1) !== 1 ? (string) $from['name'] : (string) $to['name'];
+                $this->flash('error', $off . ' is deactivated.');
                 $this->redirect('?page=accounts');
             }
             if ((float) $from['current_balance'] < $amount) {
@@ -430,6 +492,9 @@ class AccountController extends BaseController {
             );
 
             $db->commit();
+            require_once __DIR__ . '/../services/CashJournal.php';
+            CashJournal::transferSavedByNo($db, $transferNo);
+            $this->refreshDashboardAccounts();
             $this->flash('success', "Transfer {$transferNo} done. " . number_format($amount, DECIMAL_PLACES) . " moved from {$from['name']} to {$to['name']}.");
         } catch (Exception $e) {
             $db->rollback();
@@ -495,6 +560,9 @@ class AccountController extends BaseController {
                     [$date, $notes, $id]
                 );
                 $db->commit();
+                require_once __DIR__ . '/../services/CashJournal.php';
+                CashJournal::transferSaved($db, $id);
+                $this->refreshDashboardAccounts();
                 $this->logActivity(
                     'edit_account_transfer',
                     'account_transfers',
@@ -535,6 +603,9 @@ class AccountController extends BaseController {
             );
 
             $db->commit();
+            require_once __DIR__ . '/../services/CashJournal.php';
+            CashJournal::transferSaved($db, $id);
+            $this->refreshDashboardAccounts();
             $this->logActivity(
                 'edit_account_transfer',
                 'account_transfers',
@@ -619,6 +690,7 @@ class AccountController extends BaseController {
                     [$adjDate, $reasonTrim, $id]
                 );
                 $db->commit();
+                $this->refreshDashboardAccounts();
                 $this->logActivity(
                     'edit_account_adjustment',
                     'account_balance_adjustments',
@@ -659,6 +731,9 @@ class AccountController extends BaseController {
             );
 
             $db->commit();
+            require_once __DIR__ . '/../services/CashJournal.php';
+            CashJournal::adjustmentSaved($db, $id);
+            $this->refreshDashboardAccounts();
             $this->logActivity(
                 'edit_account_adjustment',
                 'account_balance_adjustments',
@@ -697,6 +772,11 @@ class AccountController extends BaseController {
         $account = $db->fetchOne("SELECT * FROM accounts WHERE id = ?", [$accountId]);
         if (!$account) {
             $this->flash('error', 'Account not found.');
+            $this->redirect('?page=accounts');
+            return;
+        }
+        if ((int) ($account['is_active'] ?? 1) !== 1) {
+            $this->flash('error', $account['name'] . ' is deactivated.');
             $this->redirect('?page=accounts');
             return;
         }
@@ -743,6 +823,9 @@ class AccountController extends BaseController {
                 ($type === 'add' ? '+' : '-') . number_format($amount, DECIMAL_PLACES) . " on {$locked['name']}" . ($reasonTrim ? " — {$reasonTrim}" : ''));
 
             $db->commit();
+            require_once __DIR__ . '/../services/CashJournal.php';
+            CashJournal::adjustmentSavedLatest($db, $accountId);
+            $this->refreshDashboardAccounts();
         } catch (Exception $e) {
             $db->rollback();
             $this->flash('error', 'Adjustment failed.');
@@ -757,6 +840,143 @@ class AccountController extends BaseController {
             ". New balance: " . APP_CURRENCY . " " . number_format($newBal['current_balance'], DECIMAL_PLACES)
         );
         $this->redirect('?page=accounts');
+    }
+
+    public function deactivate(): void {
+        Auth::authorize('settings', 'edit');
+        if (!$this->isPost()) {
+            $this->flash('error', 'Invalid request method.');
+            $this->redirect('?page=accounts');
+            return;
+        }
+
+        $id = $this->inputInt('id');
+        $db = Database::getInstance();
+        $db->beginTransaction();
+        try {
+            $account = $db->fetchOne('SELECT * FROM accounts WHERE id = ? FOR UPDATE', [$id]);
+            if (!$account) {
+                $db->rollback();
+                $this->flash('error', 'Account not found.');
+                $this->redirect('?page=accounts');
+                return;
+            }
+            if (!$this->isPausableAccount($account)) {
+                $db->rollback();
+                $this->flash('error', 'This account cannot be paused.');
+                $this->redirect('?page=accounts');
+                return;
+            }
+            if ((int) ($account['is_active'] ?? 1) !== 1) {
+                $db->rollback();
+                $this->flash('error', 'This account is already paused.');
+                $this->redirect('?page=accounts');
+                return;
+            }
+
+            $ledger = AccountBalanceService::computeFromLedger($db, $id);
+            $ledgerBal = (float) ($ledger['balance'] ?? 0);
+            $cacheBal = (float) ($account['current_balance'] ?? 0);
+            if (abs($ledgerBal) > 0.0005 || abs($cacheBal) > 0.0005) {
+                $db->rollback();
+                $shown = abs($ledgerBal) > 0.0005 ? $ledgerBal : $cacheBal;
+                $this->flash(
+                    'error',
+                    'Cannot deactivate "' . $account['name'] . '" — balance is '
+                    . APP_CURRENCY . ' ' . number_format($shown, DECIMAL_PLACES) . '.'
+                );
+                $this->redirect('?page=accounts');
+                return;
+            }
+
+            $db->execute('UPDATE accounts SET is_active = 0 WHERE id = ?', [$id]);
+            $db->commit();
+        } catch (Exception $e) {
+            $db->rollback();
+            error_log('Account deactivate failed for account ' . $id . ': ' . $e->getMessage());
+            $this->flash('error', 'Could not pause that account.');
+            $this->redirect('?page=accounts');
+            return;
+        }
+
+        $this->refreshDashboardAccounts();
+        $this->flash('success', '"' . $account['name'] . '" is paused. It is hidden from reports and the daily email.');
+        $this->redirect('?page=accounts');
+    }
+
+    public function activate(): void {
+        Auth::authorize('settings', 'edit');
+        if (!$this->isPost()) {
+            $this->flash('error', 'Invalid request method.');
+            $this->redirect('?page=accounts');
+            return;
+        }
+
+        $id = $this->inputInt('id');
+        $db = Database::getInstance();
+        $account = $db->fetchOne('SELECT * FROM accounts WHERE id = ?', [$id]);
+        if (!$account || !$this->isPausableAccount($account)) {
+            $this->flash('error', 'Account not found.');
+            $this->redirect('?page=accounts');
+            return;
+        }
+        if ((int) ($account['is_active'] ?? 1) === 1) {
+            $this->flash('error', 'This account is already on.');
+            $this->redirect('?page=accounts');
+            return;
+        }
+
+        $db->execute('UPDATE accounts SET is_active = 1 WHERE id = ?', [$id]);
+        $this->refreshDashboardAccounts();
+        $this->flash('success', '"' . $account['name'] . '" is on again.');
+        $this->redirect('?page=accounts');
+    }
+
+    /** @param array<string,mixed> $account */
+    /**
+     * Current month, unless a valid day or month was requested.
+     * A day wins over the month.
+     *
+     * @return array{date:string,month:string,start:string,end:string,label:string}
+     */
+    private function ledgerWindow(string $dateKey, string $monthKey): array {
+        $pickedDate = trim((string) $this->input($dateKey, '', 'get'));
+        $pickedMonth = trim((string) $this->input($monthKey, '', 'get'));
+        $dateOk = preg_match('/^\d{4}-\d{2}-\d{2}$/', $pickedDate) === 1
+            && strtotime($pickedDate) !== false
+            && date('Y-m-d', strtotime($pickedDate)) === $pickedDate;
+        $monthOk = preg_match('/^\d{4}-\d{2}$/', $pickedMonth) === 1
+            && strtotime($pickedMonth . '-01') !== false
+            && date('Y-m', strtotime($pickedMonth . '-01')) === $pickedMonth;
+        if ($dateOk) {
+            $start = $pickedDate;
+            return [
+                'date'  => $pickedDate,
+                'month' => substr($pickedDate, 0, 7),
+                'start' => $start,
+                'end'   => date('Y-m-d', strtotime($start . ' +1 day')),
+                'label' => date('d M Y', strtotime($start)),
+            ];
+        }
+        $month = $monthOk ? $pickedMonth : date('Y-m');
+        $start = $month . '-01';
+        return [
+            'date'  => '',
+            'month' => $month,
+            'start' => $start,
+            'end'   => date('Y-m-d', strtotime($start . ' +1 month')),
+            'label' => date('F Y', strtotime($start)),
+        ];
+    }
+
+    private function isPausableAccount(array $account): bool {
+        $type = strtolower(trim((string) ($account['type'] ?? '')));
+        $name = strtolower(trim((string) ($account['name'] ?? '')));
+        if ($type === 'bank' || $name === 'wamd cbk' || str_contains($name, 'bank')) {
+            return true;
+        }
+        $compact = preg_replace('/\s+/', '', $name) ?? '';
+        return $compact === 'silver(forlater)' || $compact === 'homebag';
     }
 
     public function delete(): void {
@@ -834,8 +1054,14 @@ class AccountController extends BaseController {
             return;
         }
 
-        self::clearAccountsCache();
+        $this->refreshDashboardAccounts();
         $this->flash('success', "Account \"{$account['name']}\" deleted.");
         $this->redirect('?page=accounts');
+    }
+
+    /** Drop the dashboard Accounts card snapshot after a ledger change on this screen. */
+    private function refreshDashboardAccounts(): void {
+        self::clearAccountsCache();
+        self::clearDashboardCache((int) Auth::warehouseId());
     }
 }

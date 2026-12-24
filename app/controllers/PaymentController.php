@@ -329,7 +329,7 @@ class PaymentController extends BaseController {
             ];
         } elseif ($preselectPartyId > 0) {
             $preselectParty = $db->fetchOne(
-                "SELECT id, name, type FROM parties WHERE id = ? AND is_active = 1",
+                "SELECT id, name, type FROM parties WHERE id = ?",
                 [$preselectPartyId]
             ) ?: null;
             if ($preselectParty) {
@@ -426,7 +426,7 @@ class PaymentController extends BaseController {
         // One party row + branch-scoped union. Skip the extra 4× EXISTS visibility query
         // (search already uses home-branch / unassigned; store() still enforces full visibility).
         $party = $this->partyModel->findWithBalance($id);
-        if (!$party || (int) ($party['is_active'] ?? 0) !== 1) {
+        if (!$party) {
             echo json_encode(['balance' => 0, 'perspective' => 'receivable']);
             return;
         }
@@ -567,6 +567,7 @@ class PaymentController extends BaseController {
         }
 
         $payAmount = $poPayLines !== [] ? $poPayTotal : $this->inputFloat('amount');
+        $ttCharge = $payType === 'out' ? round(max(0, $this->inputFloat('tt_charge_kwd')), 3) : 0.0;
         // Validate positive amount
         if ($payAmount <= 0) {
             $this->flash('error', 'Amount must be greater than zero.');
@@ -576,12 +577,12 @@ class PaymentController extends BaseController {
 
         $partyId = $this->inputInt('party_id');
         $partyRow = $this->partyModel->find($partyId);
-        if (!$partyRow || (int) ($partyRow['is_active'] ?? 0) !== 1) {
-            $this->flash('error', $partyLabel . ' not found or inactive.');
+        if (!$partyRow) {
+            $this->flash('error', $partyLabel . ' not found.');
             $this->redirect('?page=payments&action=' . $returnAction);
             return;
         }
-        if (!$this->partyModel->isVisibleInCurrentWarehouse($partyId)) {
+        if (!$this->partyModel->isOnCurrentBranch($partyId)) {
             $this->flash('error', $partyLabel . ' is not available on this branch.');
             $this->redirect('?page=payments&action=' . $returnAction);
             return;
@@ -639,6 +640,20 @@ class PaymentController extends BaseController {
 
         // Derive payment_method from account.type unless cheque_no provided
         $accountId = $this->inputInt('account_id');
+        $payAccount = Database::getInstance()->fetchOne(
+            'SELECT name, COALESCE(is_active, 1) AS is_active FROM accounts WHERE id = ?',
+            [$accountId]
+        );
+        if (!$payAccount) {
+            $this->flash('error', 'Account not found.');
+            $this->redirect('?page=payments&action=' . $returnAction);
+            return;
+        }
+        if ((int) ($payAccount['is_active'] ?? 1) !== 1) {
+            $this->flash('error', trim((string) ($payAccount['name'] ?? 'That account')) . ' is deactivated.');
+            $this->redirect('?page=payments&action=' . $returnAction);
+            return;
+        }
         $chequeNo  = trim($this->input('cheque_no'));
         $method    = $this->derivePaymentMethod($accountId, $chequeNo);
 
@@ -652,6 +667,7 @@ class PaymentController extends BaseController {
                     'payment_method' => $method,
                     'cheque_no'      => $chequeNo !== '' ? $chequeNo : null,
                     'notes'          => $this->input('notes'),
+                    'tt_charge_kwd'  => $ttCharge,
                 ],
                 $poPayLines
             );
@@ -665,6 +681,7 @@ class PaymentController extends BaseController {
                 'ref_type'       => $refType,
                 'ref_id'         => $this->inputInt('ref_id'),
                 'amount'         => $payAmount,
+                'tt_charge_kwd'  => $ttCharge,
                 'payment_method' => $method,
                 'cheque_no'      => $chequeNo ?: null,
                 'date'           => $this->input('date'),
@@ -673,6 +690,14 @@ class PaymentController extends BaseController {
         }
 
         if ($id) {
+            require_once __DIR__ . '/../services/SalesJournal.php';
+            SalesJournal::paymentSaved(Database::getInstance(), (int) $id);
+            if ($poAdvanceResult !== null) {
+                require_once __DIR__ . '/../services/PurchaseJournal.php';
+                foreach (($poAdvanceResult['payment_nos'] ?? []) as $payNoPosted) {
+                    PurchaseJournal::paymentSavedByNo(Database::getInstance(), (string) $payNoPosted);
+                }
+            }
             if ($poAdvanceResult === null) {
                 require_once __DIR__ . '/../services/LandedCostPaymentLinker.php';
                 LandedCostPaymentLinker::linkItemChargePayment(
@@ -723,7 +748,10 @@ class PaymentController extends BaseController {
                     }
                 }
             }
-            $this->flash('success', $payNo . ' recorded' . $balNote . '.');
+            $chargeNote = ($payType === 'out' && $ttCharge > 0.0005)
+                ? (' Bank charge ' . APP_CURRENCY . ' ' . number_format($ttCharge, DECIMAL_PLACES) . ' left the account.')
+                : '';
+            $this->flash('success', $payNo . ' recorded' . $balNote . '.' . $chargeNote);
 
             $afterSave = (string) ($this->input('after_save') ?? '');
             $nextQs = '';
@@ -786,11 +814,8 @@ class PaymentController extends BaseController {
         $settings = self::getSettings();
         $paymentsListBase = $this->paymentsListUrlFor($payment);
         $canEditPayment = Auth::isAdmin()
-            && (
-                (string) ($payment['ref_type'] ?? '') !== 'purchase_order'
-                || $this->isUnlockedPoAdvance($payment)
-            )
-            && (string) ($payment['ref_type'] ?? '') !== 'discount';
+            && (string) ($payment['ref_type'] ?? '') !== 'discount'
+            && !Payment::poAdvanceEditLocked($payment);
         $paymentPrintThermal = $isThermal;
 
         // Party balance — only fetch if a party is linked (PO/expense payments may have null party)
@@ -923,6 +948,7 @@ class PaymentController extends BaseController {
 
     // Edit payment form (admin only — financial fields)
     public function edit(): void {
+        Payment::ensureTtChargeSchema(Database::getInstance());
         $id          = $this->inputInt('id', 0, 'get');
         $editPayment = $this->paymentModel->findFull($id);
         $listUrl     = $editPayment ? $this->paymentsListUrlFor($editPayment) : '?page=payments';
@@ -950,16 +976,32 @@ class PaymentController extends BaseController {
             $this->redirect($this->paymentsListUrlFor($editPayment));
             return;
         }
-        if ((string) ($editPayment['ref_type'] ?? '') === 'purchase_order' && !$this->isUnlockedPoAdvance($editPayment)) {
-            $this->flash('error', 'PO advances cannot be edited. The bank transfer is posted.');
+        if (Payment::poAdvanceEditLocked($editPayment)) {
+            $this->flash('error', $this->poAdvanceLockMessage($editPayment));
             $this->redirect('?page=payments&action=detail&id=' . $id);
             return;
+        }
+        if ((string) ($editPayment['ref_type'] ?? '') === 'purchase_order') {
+            $block = $this->openPoAdvanceEditBlock(Database::getInstance(), $editPayment);
+            if ($block !== null) {
+                $this->flash('error', $block);
+                $this->redirect('?page=payments&action=detail&id=' . $id);
+                return;
+            }
         }
 
         $accounts = self::getAccounts();
         $paymentsListBase = $listUrl;
         $returnAccountId = $this->inputInt('return_account_id', 0, 'get');
         $accountsReturnUrl = $returnAccountId > 0 ? '?page=accounts&account_id=' . $returnAccountId : '';
+        $returnPoId = $this->inputInt('return_po', 0, 'get');
+        if ($returnPoId <= 0
+            || (string) ($editPayment['ref_type'] ?? '') !== 'purchase_order'
+            || (int) ($editPayment['ref_id'] ?? 0) !== $returnPoId
+        ) {
+            $returnPoId = 0;
+        }
+        $poReturnUrl = $returnPoId > 0 ? '?page=purchaseorders&action=show&id=' . $returnPoId : '';
 
         $pageTitle = 'Edit Payment: ' . $editPayment['payment_no'];
         $page      = 'payments';
@@ -1006,22 +1048,57 @@ class PaymentController extends BaseController {
             $this->redirect($listUrl);
             return;
         }
-        $unlockedPoAdvance = $this->isUnlockedPoAdvance($payment);
-        if ((string) ($payment['ref_type'] ?? '') === 'purchase_order' && !$unlockedPoAdvance) {
-            $this->flash('error', 'PO advances cannot be edited. The bank transfer is posted.');
+        $unlockedPoAdvance = (string) ($payment['ref_type'] ?? '') === 'purchase_order';
+        if (Payment::poAdvanceEditLocked($payment)) {
+            $this->flash('error', $this->poAdvanceLockMessage($payment));
             $this->redirect('?page=payments&action=detail&id=' . $id);
             return;
         }
+        if ($unlockedPoAdvance) {
+            $block = $this->openPoAdvanceEditBlock(Database::getInstance(), $payment);
+            if ($block !== null) {
+                $this->flash('error', $block);
+                $this->redirect('?page=payments&action=detail&id=' . $id);
+                return;
+            }
+        }
+
+        $ledgerIds = [];
+        foreach (self::getAccounts() as $accRow) {
+            $ledgerIds[] = (int) ($accRow['id'] ?? 0);
+        }
 
         $db = Database::getInstance();
+        Payment::ensureTtChargeSchema($db);
+        $paymentSaved = false;
         $db->beginTransaction();
 
         try {
+            $lockedPay = $db->fetchOne('SELECT * FROM payments WHERE id = ? FOR UPDATE', [$id]);
+            if (!$lockedPay || (string) ($lockedPay['status'] ?? '') !== Payment::STATUS_ACTIVE) {
+                throw new \Exception('This payment is no longer active.');
+            }
+            if ((string) ($lockedPay['ref_type'] ?? '') !== (string) ($payment['ref_type'] ?? '')
+                || (int) ($lockedPay['ref_id'] ?? 0) !== (int) ($payment['ref_id'] ?? 0)
+            ) {
+                throw new \Exception('This payment was linked to a different document. Open it again.');
+            }
+            $payment['amount'] = $lockedPay['amount'];
+            $payment['account_id'] = $lockedPay['account_id'];
+            $payment['party_id'] = $lockedPay['party_id'];
+            $payment['warehouse_id'] = $lockedPay['warehouse_id'];
+            $payment['payment_type'] = $lockedPay['payment_type'];
+            $payment['date'] = $lockedPay['date'];
+            $unlockedPoAdvance = (string) ($lockedPay['ref_type'] ?? '') === 'purchase_order';
+
             $newPartyId = $this->inputInt('party_id');
-            $newAmount  = $this->inputFloat('amount');
-            $oldAmount  = (float) $payment['amount'];
+            $newAmount  = round($this->inputFloat('amount'), 3);
+            $oldAmount  = round((float) $payment['amount'], 3);
             $oldPartyId = (int) ($payment['party_id'] ?? 0);
-            $finalPartyId = $newPartyId > 0 ? $newPartyId : $oldPartyId;
+            if ($unlockedPoAdvance && $newPartyId > 0 && $newPartyId !== $oldPartyId) {
+                throw new \Exception('The supplier on a purchase-order advance cannot be changed here.');
+            }
+            $finalPartyId = $unlockedPoAdvance ? $oldPartyId : ($newPartyId > 0 ? $newPartyId : $oldPartyId);
             $partyChanged  = $finalPartyId !== $oldPartyId;
             $amountChanged = abs($newAmount - $oldAmount) > 0.001;
 
@@ -1030,12 +1107,18 @@ class PaymentController extends BaseController {
                 throw new \Exception('Amount must be greater than zero.');
             }
 
+            $newDate = $this->input('date');
+            $parsedDate = \DateTime::createFromFormat('Y-m-d', $newDate);
+            if (!$parsedDate || $parsedDate->format('Y-m-d') !== $newDate) {
+                throw new \Exception('Enter a valid payment date.');
+            }
+
             if ($partyChanged) {
                 $newParty = $this->partyModel->find($finalPartyId);
-                if (!$newParty || (int) ($newParty['is_active'] ?? 0) !== 1) {
-                    throw new \Exception('Selected party not found or inactive.');
+                if (!$newParty) {
+                    throw new \Exception('Selected party not found.');
                 }
-                if (!$this->partyModel->isVisibleInCurrentWarehouse($finalPartyId)) {
+                if (!$this->partyModel->isOnCurrentBranch($finalPartyId)) {
                     throw new \Exception('Selected party is not available on this branch.');
                 }
                 $payMode = (($payment['payment_type'] ?? 'in') === 'out') ? 'out' : 'in';
@@ -1048,6 +1131,17 @@ class PaymentController extends BaseController {
             $newAccountId = $this->inputInt('account_id') ?: (int) $payment['account_id'];
             $oldAcc = (int) $payment['account_id'];
             $newAcc = (int) $newAccountId;
+            if ($newAcc !== $oldAcc && !in_array($newAcc, $ledgerIds, true)) {
+                throw new \Exception('That account is not on this branch ledger.');
+            }
+            $newNotes = $this->input('notes');
+            $newNotes = $newNotes === '' ? null : $newNotes;
+            $oldCharge = round((float) ($lockedPay['tt_charge_kwd'] ?? 0), 3);
+            $newCharge = ($payment['payment_type'] === 'out')
+                ? round(max(0, $this->inputFloat('tt_charge_kwd')), 3)
+                : 0.0;
+            $oldCash = round($oldAmount + (($payment['payment_type'] === 'out') ? $oldCharge : 0), 3);
+            $newCash = round($newAmount + (($payment['payment_type'] === 'out') ? $newCharge : 0), 3);
 
             // Fix account balances: fully reverse old, then apply new
             if ($payment['ref_type'] !== 'discount') {
@@ -1057,45 +1151,80 @@ class PaymentController extends BaseController {
                     $this->paymentModel->lockAccountForPosting($oldAcc, false);
                 }
                 $this->paymentModel->lockAccountForPosting($newAcc, $newAcc !== $oldAcc);
-                // Step 1: Reverse old amount from old account
-                if ($payment['payment_type'] === 'in') {
+                $isInPayment = ($payment['payment_type'] === 'in');
+                if ($isInPayment) {
+                    $takeBack = $newAcc === $oldAcc
+                        ? round($oldAmount - $newAmount, 3)
+                        : $oldAmount;
+                    if ($takeBack > 0.0005) {
+                        $this->paymentModel->assertCanDebit($oldAcc, $takeBack, false);
+                    }
+                }
+                // Step 1: Reverse old cash from old account (transfer plus TT bank charge)
+                if ($isInPayment) {
                     $db->execute("UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?", [$oldAmount, $payment['account_id']]);
                 } else {
-                    $db->execute("UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?", [$oldAmount, $payment['account_id']]);
+                    $db->execute("UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?", [$oldCash, $payment['account_id']]);
+                    $this->paymentModel->assertCanDebit($newAcc, $newCash, $newAcc !== $oldAcc);
                 }
-                // Step 2: Apply new amount to new (or same) account
-                if ($payment['payment_type'] === 'in') {
+                // Step 2: Apply new cash to new (or same) account
+                if ($isInPayment) {
                     $db->execute("UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?", [$newAmount, $newAccountId]);
                 } else {
-                    $db->execute("UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?", [$newAmount, $newAccountId]);
+                    $db->execute("UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?", [$newCash, $newAccountId]);
                 }
             }
 
             // Party change must not keep a stale invoice link (wrong AR/AP allocation).
-            // An unlocked PO advance stays linked; the PO supplier is updated instead.
+            // A PO advance keeps its receipt number, PO link, supplier, and branch.
             $clearRef = $partyChanged && (int) ($payment['ref_id'] ?? 0) > 0 && !$unlockedPoAdvance;
+            $payWh = (int) ($payment['warehouse_id'] ?? 0);
+            if ($payWh <= 0) {
+                $payWh = 1;
+            }
             if ($clearRef) {
                 $db->execute(
-                    "UPDATE payments SET amount=?, date=?, account_id=?, notes=?, party_id=?, ref_id=0 WHERE id=?",
+                    "UPDATE payments SET amount=?, tt_charge_kwd=?, date=?, account_id=?, notes=?, party_id=?, ref_id=0
+                     WHERE id=? AND COALESCE(warehouse_id, 1) = ?",
                     [
                         $newAmount,
-                        $this->input('date') ?: $payment['date'],
+                        $newCharge,
+                        $newDate,
                         $newAccountId,
-                        $this->input('notes') ?: null,
+                        $newNotes,
+                        $finalPartyId,
+                        $id,
+                        $payWh,
+                    ]
+                );
+            } elseif ($unlockedPoAdvance) {
+                $db->execute(
+                    "UPDATE payments
+                     SET amount=?, tt_charge_kwd=?, date=?, account_id=?, notes=?, party_id=?
+                     WHERE id=? AND ref_type='purchase_order'",
+                    [
+                        $newAmount,
+                        $newCharge,
+                        $newDate,
+                        $newAccountId,
+                        $newNotes,
                         $finalPartyId,
                         $id,
                     ]
                 );
             } else {
                 $db->execute(
-                    "UPDATE payments SET amount=?, date=?, account_id=?, notes=?, party_id=? WHERE id=?",
+                    "UPDATE payments SET amount=?, tt_charge_kwd=?, date=?, account_id=?, notes=?, party_id=?
+                     WHERE id=? AND COALESCE(warehouse_id, 1) = ?",
                     [
                         $newAmount,
-                        $this->input('date') ?: $payment['date'],
+                        $newCharge,
+                        $newDate,
                         $newAccountId,
-                        $this->input('notes') ?: null,
+                        $newNotes,
                         $finalPartyId,
                         $id,
+                        $payWh,
                     ]
                 );
             }
@@ -1135,10 +1264,26 @@ class PaymentController extends BaseController {
             }
 
             if ($unlockedPoAdvance) {
-                $this->syncUnlockedPoAdvance($db, (int) ($payment['ref_id'] ?? 0), $finalPartyId, (int) $newAccountId);
+                $this->syncUnlockedPoAdvance(
+                    $db,
+                    (int) ($payment['ref_id'] ?? 0),
+                    $finalPartyId,
+                    (int) $newAccountId,
+                    $payWh
+                );
+                $db->execute(
+                    "UPDATE payments SET amount = ? WHERE id = ? AND ref_type = 'purchase_order'",
+                    [$newAmount, $id]
+                );
+                $storedPay = $db->fetchOne('SELECT amount FROM payments WHERE id = ?', [$id]);
+                $storedAmount = round((float) ($storedPay['amount'] ?? 0), 3);
+                if (abs($storedAmount - $newAmount) > 0.001) {
+                    throw new \Exception('The payment amount did not save. Open the receipt and try again.');
+                }
             }
 
             $db->commit();
+            $paymentSaved = true;
 
             $rebuildWarned = false;
             // Rebuild FIFO invoice allocation for affected parties (standalone receipts use party FIFO, not ref_id alone)
@@ -1183,6 +1328,8 @@ class PaymentController extends BaseController {
             }
             $this->logActivity('edit_payment', 'payments', $id, $logMsg);
             self::clearDashboardCache((int) ($payment['warehouse_id'] ?? 0));
+            require_once __DIR__ . '/../services/SalesJournal.php';
+            SalesJournal::paymentSaved($db, $id);
             if ($rebuildWarned) {
                 $this->flash(
                     'warning',
@@ -1191,7 +1338,10 @@ class PaymentController extends BaseController {
                     . ' Use Party Master → Admin: rebuild invoice allocation.'
                 );
             } else {
-                $this->flash('success', "Payment {$payment['payment_no']} updated.");
+                $amountNote = ($unlockedPoAdvance && $amountChanged)
+                    ? (' Amount is now ' . number_format($newAmount, 3) . '.')
+                    : '';
+                $this->flash('success', "Payment {$payment['payment_no']} updated." . $amountNote);
             }
 
         } catch (\Exception $e) {
@@ -1202,7 +1352,7 @@ class PaymentController extends BaseController {
         $returnAccountId = $this->inputInt('return_account_id') ?: $this->inputInt('return_account_id', 0, 'get');
 
         // Redirect to print if requested (uses Default Print: A5 or Thermal)
-        if ($this->input('print_after_save') === '1') {
+        if ($paymentSaved && $this->input('print_after_save') === '1') {
             if (Auth::printTemplate() === 'thermal') {
                 $this->redirect("?page=payments&action=thermalPrint&id={$id}&thermal=1&autoprint=1");
                 return;
@@ -1216,58 +1366,162 @@ class PaymentController extends BaseController {
             return;
         }
 
+        $returnPoId = $this->inputInt('return_po');
+        $returnPoMatches = $returnPoId > 0
+            && (string) ($payment['ref_type'] ?? '') === 'purchase_order'
+            && (int) ($payment['ref_id'] ?? 0) === $returnPoId;
+        if ($returnPoMatches && $paymentSaved) {
+            $this->redirect('?page=purchaseorders&action=show&id=' . $returnPoId);
+            return;
+        }
+        if ($returnPoMatches && !$paymentSaved) {
+            $this->redirect('?page=payments&action=edit&id=' . $id . '&return_po=' . $returnPoId);
+            return;
+        }
+
         $this->redirect("?page=payments&action=detail&id={$id}");
+    }
+
+    /** Why a PO advance row cannot be opened for edit. Empty status means the PO join missed. */
+    private function poAdvanceLockMessage(array $payment): string {
+        $poNo = trim((string) ($payment['po_no'] ?? ''));
+        $label = $poNo !== '' ? $poNo : 'This purchase order';
+        $status = (string) ($payment['po_status'] ?? '');
+        if ($status === 'converted') {
+            return $label . ' is already a purchase invoice. Editing this advance would change the supplier bill and stock cost.';
+        }
+        if ($status === 'cancelled') {
+            return $label . ' is cancelled. This amount is supplier credit, not an open advance.';
+        }
+        if ($status === '') {
+            return 'This payment is not linked to an open purchase order.';
+        }
+        return $label . ' is not an open purchase order, so this advance cannot be edited.';
+    }
+
+    /**
+     * Extra block for a draft/paid PO whose cash is already in stock or on a live invoice.
+     * Returns null when the advance is still only a posted PO payment.
+     */
+    private function openPoAdvanceEditBlock($db, array $payment): ?string {
+        $poId = (int) ($payment['ref_id'] ?? 0);
+        $poNo = trim((string) ($payment['po_no'] ?? ''));
+        $label = $poNo !== '' ? $poNo : 'This purchase order';
+        if ($poId <= 0) {
+            return 'This payment is not linked to an open purchase order.';
+        }
+        $applied = $db->fetchOne(
+            "SELECT s.shipment_no
+             FROM shipment_purchase_orders spo
+             JOIN shipments s ON s.id = spo.shipment_id
+             WHERE spo.po_id = ? AND s.status = 'applied'
+             LIMIT 1",
+            [$poId]
+        );
+        if ($applied) {
+            $shipNo = trim((string) ($applied['shipment_no'] ?? ''));
+            $where = $shipNo !== '' ? ' (' . $shipNo . ')' : '';
+            return 'Goods on ' . $label . ' were received' . $where . '. Landed cost is already on stock, so this advance cannot be edited.';
+        }
+        $po = $db->fetchOne(
+            'SELECT converted_to FROM purchase_orders WHERE id = ?',
+            [$poId]
+        );
+        $convertedTo = (int) ($po['converted_to'] ?? 0);
+        if ($convertedTo > 0) {
+            $purchase = $db->fetchOne(
+                'SELECT invoice_no, status FROM purchases WHERE id = ?',
+                [$convertedTo]
+            );
+            if ($purchase && (string) ($purchase['status'] ?? '') !== 'cancelled') {
+                $inv = trim((string) ($purchase['invoice_no'] ?? ''));
+                return $label . ' is linked to purchase invoice' . ($inv !== '' ? ' ' . $inv : '') . '. Edit that invoice instead of this advance.';
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Keep an open PO's paid amount, KWD total, account, and status aligned with its Payment Out rows.
+     * Supplier and warehouse stay. A foreign order's line KWD follows the bank amount.
+     *
+     * @throws \Exception
+     */
+    private function syncUnlockedPoAdvance($db, int $poId, int $partyId, int $accountId, int $paymentWarehouseId): void {
+        if ($poId <= 0) {
+            throw new \Exception('This payment is not linked to an open purchase order.');
+        }
+        $po = $db->fetchOne(
+            "SELECT id, po_no, status, subtotal_kwd, other_charges_kwd, adjustment_kwd,
+                    party_id, warehouse_id, converted_to
+             FROM purchase_orders WHERE id = ? FOR UPDATE",
+            [$poId]
+        );
+        if (!$po) {
+            throw new \Exception('This payment is not linked to an open purchase order.');
+        }
+        $poNo = trim((string) ($po['po_no'] ?? ''));
+        $label = $poNo !== '' ? $poNo : 'This purchase order';
+        $status = (string) ($po['status'] ?? '');
+        if ($status === 'converted') {
+            throw new \Exception($label . ' is already a purchase invoice. Editing this advance would change the supplier bill and stock cost.');
+        }
+        if ($status === 'cancelled') {
+            throw new \Exception($label . ' is cancelled. This amount is supplier credit, not an open advance.');
+        }
+        if (!in_array($status, ['draft', 'paid'], true)) {
+            throw new \Exception($label . ' is not an open purchase order, so this advance cannot be edited.');
+        }
+        $poWh = (int) ($po['warehouse_id'] ?? 0);
+        if ($poWh <= 0) {
+            throw new \Exception($label . ' has no branch.');
+        }
+        $sessionWh = (int) (Auth::warehouseId() ?? 0);
+        if ($poWh > 0 && $sessionWh > 0 && $poWh !== $sessionWh) {
+            throw new \Exception($label . ' is on a different branch.');
+        }
+        if ($paymentWarehouseId > 0 && $poWh > 0 && $paymentWarehouseId !== $poWh) {
+            throw new \Exception('This payment is on a different branch from ' . $label . '.');
+        }
+        if ((int) ($po['party_id'] ?? 0) !== $partyId) {
+            throw new \Exception('This advance stays with the supplier on ' . $label . '.');
+        }
+        $applied = $db->fetchOne(
+            "SELECT s.shipment_no
+             FROM shipment_purchase_orders spo
+             JOIN shipments s ON s.id = spo.shipment_id
+             WHERE spo.po_id = ? AND s.status = 'applied'
+             LIMIT 1",
+            [$poId]
+        );
+        if ($applied) {
+            throw new \Exception('Goods on ' . $label . ' were received. Landed cost is already on stock, so this advance cannot be edited.');
+        }
+        $convertedTo = (int) ($po['converted_to'] ?? 0);
+        if ($convertedTo > 0) {
+            $purchase = $db->fetchOne(
+                'SELECT invoice_no, status FROM purchases WHERE id = ?',
+                [$convertedTo]
+            );
+            if ($purchase && (string) ($purchase['status'] ?? '') !== 'cancelled') {
+                throw new \Exception($label . ' is linked to a purchase invoice. Edit that invoice instead of this advance.');
+            }
+        }
+
+        $sum = round((float) ($db->fetchOne(
+            "SELECT COALESCE(SUM(amount), 0) AS tot
+             FROM payments
+             WHERE ref_type = 'purchase_order' AND ref_id = ? AND status = 'active'
+               AND COALESCE(warehouse_id, 1) = ?",
+            [$poId, $poWh > 0 ? $poWh : $paymentWarehouseId]
+        )['tot'] ?? 0), 3);
+        $this->paymentModel->syncOpenPoCash($poId, $sum, $accountId, $poWh);
     }
 
     /**
      * Delete a mistaken payment row and reverse account + FIFO invoice effects.
      * Requires Payments → Delete permission (admins have all actions).
      */
-    private function isUnlockedPoAdvance(array $payment): bool {
-        return (string) ($payment['ref_type'] ?? '') === 'purchase_order'
-            && (string) ($payment['po_no'] ?? '') === Payment::UNLOCK_PO_ADVANCE_NO;
-    }
-
-    /** Keep PO-000077 paid amount, account, supplier, and status aligned with its Payment Out. */
-    private function syncUnlockedPoAdvance($db, int $poId, int $partyId, int $accountId): void {
-        if ($poId <= 0) {
-            return;
-        }
-        $po = $db->fetchOne(
-            "SELECT id, po_no, status, subtotal_kwd, other_charges_kwd, adjustment_kwd, party_id
-             FROM purchase_orders WHERE id = ? FOR UPDATE",
-            [$poId]
-        );
-        if (!$po || (string) ($po['po_no'] ?? '') !== Payment::UNLOCK_PO_ADVANCE_NO) {
-            return;
-        }
-        $sum = round((float) ($db->fetchOne(
-            "SELECT COALESCE(SUM(amount), 0) AS tot
-             FROM payments
-             WHERE ref_type = 'purchase_order' AND ref_id = ? AND status = 'active'",
-            [$poId]
-        )['tot'] ?? 0), 3);
-        $total = round(
-            (float) $po['subtotal_kwd'] + (float) $po['other_charges_kwd'] + (float) $po['adjustment_kwd'],
-            3
-        );
-        $tol = min(0.100, max(0.001, round($total * 0.00001, 3)));
-        $status = (string) ($po['status'] ?? 'draft');
-        if (!in_array($status, ['converted', 'cancelled'], true)) {
-            $status = ($sum > 0 && round($total - $sum, 3) <= $tol) ? 'paid' : 'draft';
-        }
-        $db->execute(
-            "UPDATE purchase_orders SET paid_kwd = ?, account_id = ?, party_id = ?, status = ? WHERE id = ?",
-            [
-                $sum,
-                $accountId > 0 ? $accountId : null,
-                $partyId > 0 ? $partyId : (int) $po['party_id'],
-                $status,
-                $poId,
-            ]
-        );
-    }
-
     public function delete(): void {
         if (!$this->isPost()) {
             $this->redirect('?page=payments');
@@ -1310,6 +1564,8 @@ class PaymentController extends BaseController {
 
         $ok = $this->paymentModel->deleteWithReversal($id);
         if ($ok) {
+            require_once __DIR__ . '/../services/SalesJournal.php';
+            SalesJournal::paymentDeleted(Database::getInstance(), $id);
             $this->logActivity('delete_payment', 'payments', $id, 'Deleted ' . ($payment['payment_no'] ?? ''));
             self::clearDashboardCache((int) ($payment['warehouse_id'] ?? 0));
             $this->flash('success', 'Payment ' . ($payment['payment_no'] ?? '') . ' deleted; balances reversed.');

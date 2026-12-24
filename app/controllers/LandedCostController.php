@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/BaseController.php';
+require_once __DIR__ . '/../models/Payment.php';
 require_once __DIR__ . '/../services/PurchaseOrderConverter.php';
 require_once __DIR__ . '/../services/LandedCostAllocator.php';
 require_once __DIR__ . '/../services/ImportPayableAccrualService.php';
@@ -32,7 +33,13 @@ class LandedCostController extends BaseController {
                         SELECT SUM(CASE WHEN sic.is_applied = 1
                             THEN sic.freight_hk_dxb + COALESCE(sic.packing_dxb, 0) + sic.freight_dxb_kwt + sic.partner_profit_per_pc * sic.quantity ELSE 0 END)
                         FROM shipment_item_charges sic WHERE sic.shipment_id = s.id
-                    ), 0) + COALESCE(SUM(CASE WHEN sc.is_applied = 1 THEN sc.amount ELSE 0 END), 0) as applied_cost
+                    ), 0) + COALESCE(SUM(CASE WHEN sc.is_applied = 1 THEN sc.amount ELSE 0 END), 0) as applied_cost,
+                    COALESCE((
+                        SELECT SUM(poi.quantity)
+                        FROM shipment_purchase_orders spo_qty
+                        JOIN purchase_order_items poi ON poi.po_id = spo_qty.po_id
+                        WHERE spo_qty.shipment_id = s.id
+                    ), 0) as total_qty
              FROM shipments s
              LEFT JOIN shipment_purchase_orders spo ON spo.shipment_id = s.id
              LEFT JOIN shipment_purchases sp ON sp.shipment_id = s.id
@@ -258,6 +265,13 @@ class LandedCostController extends BaseController {
         }
 
         $importPartner = $this->importPartnerParty($db);
+        $canAddPacking = false;
+        $packingAddPartyName = '';
+        if (Auth::isAdmin() && $this->packingAddBlockReason($db, $shipment) === null) {
+            $canAddPacking = true;
+            $packPartyId = $this->resolveFreightForwarderId($db, $this->defaultPackingDxbForwarderName());
+            $packingAddPartyName = $this->forwarderDisplayName($db, $packPartyId, $this->defaultPackingDxbForwarderName());
+        }
 
         $pageTitle = $shipment['shipment_no'];
         $page      = 'landedcost';
@@ -394,6 +408,8 @@ class LandedCostController extends BaseController {
             );
 
             $db->commit();
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::shipmentReceived($db, $id);
             self::clearDashboardCache($this->warehouseId());
 
             $this->flash(
@@ -406,6 +422,105 @@ class LandedCostController extends BaseController {
             $this->flash('error', 'Receive failed: ' . $e->getMessage());
         }
         $this->redirect('?page=landedcost&action=view&id=' . $id);
+    }
+
+    /**
+     * Admin adds DXB packing that was left blank on a shipment already received in Kuwait.
+     */
+    public function addPacking(): void {
+        if (!Auth::isAdmin()) {
+            $this->flash('error', 'Only admin can add packing after a shipment is received.');
+            $this->redirect('?page=landedcost');
+            return;
+        }
+        if (!$this->isPost()) {
+            $this->redirect('?page=landedcost');
+            return;
+        }
+
+        $db = $this->db();
+        $id = $this->inputInt('shipment_id');
+        $shipment = $this->loadShipment($db, $id);
+        $back = '?page=landedcost&action=view&id=' . $id;
+        if (!$shipment) {
+            $this->flash('error', 'Shipment not found.');
+            $this->redirect('?page=landedcost');
+            return;
+        }
+
+        $reason = $this->packingAddBlockReason($db, $shipment);
+        if ($reason !== null) {
+            $this->flash('error', $reason);
+            $this->redirect($back);
+            return;
+        }
+
+        $rawIds = $_POST['pack_charge_id'] ?? [];
+        $rawPcs = $_POST['pack_pc'] ?? [];
+        if (!is_array($rawIds) || !is_array($rawPcs)) {
+            $this->flash('error', 'Enter packing per piece on each line.');
+            $this->redirect($back);
+            return;
+        }
+        $posted = [];
+        foreach ($rawIds as $i => $cid) {
+            $cid = (int) $cid;
+            if ($cid <= 0) {
+                continue;
+            }
+            $posted[$cid] = round((float) ($rawPcs[$i] ?? 0), 3);
+        }
+
+        $db->beginTransaction();
+        try {
+            $locked = $db->fetchOne(
+                "SELECT id, status, warehouse_id, received_date, shipment_no FROM shipments WHERE id = ? FOR UPDATE",
+                [$id]
+            );
+            if (!$locked || ($locked['status'] ?? '') !== 'applied') {
+                throw new Exception('This shipment is not a received shipment.');
+            }
+            $shipment['item_charges'] = $db->fetchAll(
+                "SELECT id, packing_dxb, packing_dxb_payment_id
+                 FROM shipment_item_charges WHERE shipment_id = ? FOR UPDATE",
+                [$id]
+            );
+            $shipment['status'] = $locked['status'];
+            $shipment['warehouse_id'] = $locked['warehouse_id'];
+            $reason = $this->packingAddBlockReason($db, $shipment);
+            if ($reason !== null) {
+                throw new Exception($reason);
+            }
+
+            $purchaseIds = array_map('intval', array_column(
+                $db->fetchAll("SELECT purchase_id FROM shipment_purchases WHERE shipment_id = ?", [$id]),
+                'purchase_id'
+            ));
+            $partyId = $this->resolveFreightForwarderId($db, $this->defaultPackingDxbForwarderName());
+            $result = LandedCostAllocator::applyAddedPacking($db, $id, $purchaseIds, $posted, $partyId);
+
+            $receivedDate = (string) ($locked['received_date'] ?: date('Y-m-d'));
+            $wh = (int) ($locked['warehouse_id'] ?? 0) ?: $this->warehouseId();
+            $created = ImportPayableAccrualService::createMissingPackingAccruals($db, $id, $receivedDate, $wh);
+            if ($created !== (int) $result['lines']) {
+                throw new Exception('Packing due was not opened for every line. Nothing was saved.');
+            }
+
+            $db->commit();
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::shipmentReceived($db, $id);
+            self::clearDashboardCache($wh);
+            $this->flash(
+                'success',
+                $locked['shipment_no'] . ': DXB packing KWD '
+                . number_format((float) $result['total'], DECIMAL_PLACES)
+                . ' added to unit cost and Packing due.'
+            );
+        } catch (Exception $e) {
+            $db->rollback();
+            $this->flash('error', $e->getMessage());
+        }
+        $this->redirect($back);
     }
 
     public function recordPayment(): void {
@@ -476,6 +591,7 @@ class LandedCostController extends BaseController {
                 ]
             );
 
+            (new Payment())->assertCanDebit((int) $accId, (float) $amount);
             $db->execute(
                 "UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?",
                 [$amount, $accId]
@@ -486,6 +602,8 @@ class LandedCostController extends BaseController {
             );
 
             $db->commit();
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::paymentSaved($db, $paymentId);
             $this->flash('success', "Payment {$payNo} recorded for logistics charge.");
         } catch (Exception $e) {
             $db->rollback();
@@ -776,16 +894,24 @@ class LandedCostController extends BaseController {
         $invoiceAmt = $this->suggestFreightInvoiceAmount($allocated);
         $paySum = round(array_sum(array_map(static fn ($p) => (float) $p['amount'], $paymentsList)), 3);
         $tolerance = max(2.0, round($allocated * 0.02, 3)); // allow ~890 vs 888 rounding
-        if (abs($paySum - $invoiceAmt) > $tolerance && abs($paySum - $allocated) > $tolerance) {
+        $overCap = max(15.0, round($allocated * 0.05, 3));
+        $closeEnough = abs($paySum - $invoiceAmt) <= $tolerance || abs($paySum - $allocated) <= $tolerance;
+        $over = round($paySum - $allocated, 3);
+        $coversBill = $paySum + $tolerance + 0.0005 >= $allocated || $paySum + $tolerance + 0.0005 >= $invoiceAmt;
+        if (!$coversBill || ($over > $overCap + 0.0005 && !$closeEnough)) {
             $payNos = implode(' + ', array_map(static fn ($p) => (string) $p['payment_no'], $paymentsList));
+            $reason = !$coversBill
+                ? 'is short of this freight bill'
+                : 'is more than ' . number_format($overCap, DECIMAL_PLACES) . ' above this freight bill';
             $this->flash(
                 'error',
                 sprintf(
-                    'Selected %s = %s does not match invoice ~%s / allocated %s — select PAYs that together equal the Hi-IQ total.',
+                    'Selected %s = %s %s of %s (invoice ~%s).',
                     $payNos,
                     number_format($paySum, DECIMAL_PLACES),
-                    number_format($invoiceAmt, DECIMAL_PLACES),
-                    number_format($allocated, DECIMAL_PLACES)
+                    $reason,
+                    number_format($allocated, DECIMAL_PLACES),
+                    number_format($invoiceAmt, DECIMAL_PLACES)
                 )
             );
             $this->redirect('?page=landedcost&action=payables');
@@ -809,6 +935,8 @@ class LandedCostController extends BaseController {
                 }
             }
             $this->logActivity('link_freight_payment', 'payments', (int) $payId);
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::paymentSaved($db, (int) $payId);
         }
         require_once __DIR__ . '/../models/Party.php';
         Party::clearBalanceListCache();
@@ -819,14 +947,19 @@ class LandedCostController extends BaseController {
         $payLabel = implode(', ', $usedPayNos !== [] ? $usedPayNos : array_map(static fn ($p) => (string) $p['payment_no'], $paymentsList));
 
         if ($linked === count($chargeIds)) {
+            $extra = round($paySum - $allocated, 3);
+            $extraNote = $extra > 0.001
+                ? sprintf(' Extra %s stays on %s.', number_format($extra, DECIMAL_PLACES), $partyName !== '' ? $partyName : 'the forwarder')
+                : '';
             $this->flash(
                 'success',
                 sprintf(
-                    'Marked paid via %s (%s KWD) — %d lines on %s cleared, no new cash.',
+                    'Marked paid via %s (%s KWD) — %d lines on %s cleared, no new cash.%s',
                     $payLabel,
                     number_format($paySum, DECIMAL_PLACES),
                     $linked,
-                    $shipmentNo !== '' ? $shipmentNo : 'shipment'
+                    $shipmentNo !== '' ? $shipmentNo : 'shipment',
+                    $extraNote
                 )
             );
         } else {
@@ -1421,6 +1554,8 @@ class LandedCostController extends BaseController {
         }
 
         $linked = LandedCostPaymentLinker::linkFreightBulkPayment($db, $refType, (int) $payId, $chargeIds);
+        require_once __DIR__ . '/../services/PurchaseJournal.php';
+        PurchaseJournal::paymentSaved($db, (int) $payId);
         $this->logActivity('create_payment', 'payments', (int) $payId);
         self::clearDashboardCache($wh);
 
@@ -1794,6 +1929,8 @@ class LandedCostController extends BaseController {
                 }
             }
             $this->logActivity('link_packing_payment', 'payments', (int) $payId);
+            require_once __DIR__ . '/../services/PurchaseJournal.php';
+            PurchaseJournal::paymentSaved($db, (int) $payId);
         }
 
         PackingVendorBillService::cancelPaidPackingAccruals(
@@ -1858,6 +1995,8 @@ class LandedCostController extends BaseController {
                 (int) ($firstPay['account_id'] ?? 0)
             );
             if ($discPayId > 0) {
+                require_once __DIR__ . '/../services/PurchaseJournal.php';
+                PurchaseJournal::paymentSaved($db, $discPayId);
                 $this->logActivity('create_payment', 'payments', $discPayId);
             }
         }
@@ -2136,6 +2275,11 @@ class LandedCostController extends BaseController {
             );
         }
 
+        require_once __DIR__ . '/../services/PurchaseJournal.php';
+        PurchaseJournal::paymentSaved($db, (int) $payId);
+        if ($discPayId > 0) {
+            PurchaseJournal::paymentSaved($db, $discPayId);
+        }
         $this->logActivity('create_payment', 'payments', (int) $payId);
         if ($discPayId > 0) {
             $this->logActivity('create_payment', 'payments', $discPayId);
@@ -2288,7 +2432,7 @@ class LandedCostController extends BaseController {
             return null;
         }
         return $db->fetchOne(
-            "SELECT id, name, party_code FROM parties WHERE id = ? AND is_active = 1",
+            "SELECT id, name, party_code FROM parties WHERE id = ?",
             [$id]
         ) ?: null;
     }
@@ -2436,6 +2580,8 @@ class LandedCostController extends BaseController {
         }
 
         $linked = LandedCostPaymentLinker::linkPartnerBulkPayment($db, (int) $payId, $chargeIds);
+        require_once __DIR__ . '/../services/PurchaseJournal.php';
+        PurchaseJournal::paymentSaved($db, (int) $payId);
         $this->logActivity('create_payment', 'payments', (int) $payId);
         self::clearDashboardCache($this->warehouseId());
 
@@ -2601,11 +2747,19 @@ class LandedCostController extends BaseController {
 
         $db->beginTransaction();
         try {
+            $payGuard = new Payment();
             if ($payment['payment_type'] === 'in') {
+                $takeBack = (int) $newAccount === (int) $payment['account_id']
+                    ? round($oldAmount - $newAmount, 3)
+                    : $oldAmount;
+                if ($takeBack > 0.0005) {
+                    $payGuard->assertCanDebit((int) $payment['account_id'], $takeBack, false);
+                }
                 $db->execute('UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?', [$oldAmount, $payment['account_id']]);
                 $db->execute('UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?', [$newAmount, $newAccount]);
             } else {
                 $db->execute('UPDATE accounts SET current_balance = current_balance + ? WHERE id = ?', [$oldAmount, $payment['account_id']]);
+                $payGuard->assertCanDebit((int) $newAccount, $newAmount, (int) $newAccount !== (int) $payment['account_id']);
                 $db->execute('UPDATE accounts SET current_balance = current_balance - ? WHERE id = ?', [$newAmount, $newAccount]);
             }
 
@@ -3189,7 +3343,8 @@ class LandedCostController extends BaseController {
         }
 
         $shipment['purchase_orders'] = $db->fetchAll(
-            "SELECT po.id, po.po_no, po.date, po.subtotal_kwd, po.status, po.currency, par.name as supplier_name
+            "SELECT po.id, po.po_no, po.date, po.subtotal_kwd, po.other_charges_kwd, po.adjustment_kwd,
+                    po.status, po.currency, par.name as supplier_name
              FROM shipment_purchase_orders spo
              JOIN purchase_orders po ON po.id = spo.po_id
              JOIN parties par ON par.id = po.party_id
@@ -3286,6 +3441,86 @@ class LandedCostController extends BaseController {
         ];
     }
 
+    /**
+     * Received shipment whose DXB packing is still blank.
+     * Null means admin may add packing once.
+     *
+     * @param array<string,mixed> $shipment
+     */
+    private function packingAddBlockReason(Database $db, array $shipment): ?string {
+        if (!Auth::isAdmin()) {
+            return 'Only admin can add packing after a shipment is received.';
+        }
+        if (($shipment['status'] ?? '') !== 'applied') {
+            return 'Type packing on the shipment form before receive.';
+        }
+
+        $shipWh = (int) ($shipment['warehouse_id'] ?? 0);
+        if ($shipWh > 0 && $shipWh !== $this->warehouseId()) {
+            return 'This shipment belongs to another branch.';
+        }
+
+        $id = (int) ($shipment['id'] ?? 0);
+        if ($id <= 0) {
+            return 'Shipment not found.';
+        }
+
+        $charges = $shipment['item_charges'] ?? null;
+        if (!is_array($charges)) {
+            $charges = $db->fetchAll(
+                "SELECT id, packing_dxb, packing_dxb_payment_id
+                 FROM shipment_item_charges WHERE shipment_id = ?",
+                [$id]
+            );
+        }
+        if ($charges === []) {
+            return 'This shipment has no item lines to put packing on.';
+        }
+        foreach ($charges as $ch) {
+            if ((float) ($ch['packing_dxb'] ?? 0) > 0.001) {
+                return 'DXB packing is already on this shipment.';
+            }
+            if (!empty($ch['packing_dxb_payment_id'])) {
+                return 'Packing on this shipment is already paid.';
+            }
+        }
+
+        $accrual = $db->fetchOne(
+            "SELECT id FROM import_payable_accruals
+             WHERE shipment_id = ? AND leg = 'packing_dxb' LIMIT 1",
+            [$id]
+        );
+        if ($accrual) {
+            return 'Packing due already has a row for this shipment.';
+        }
+
+        $cancelled = $db->fetchOne(
+            "SELECT p.invoice_no
+             FROM shipment_purchases sp
+             JOIN purchases p ON p.id = sp.purchase_id
+             WHERE sp.shipment_id = ? AND p.status = 'cancelled'
+             LIMIT 1",
+            [$id]
+        );
+        if ($cancelled) {
+            return 'A purchase invoice on this shipment is cancelled.';
+        }
+
+        $purchaseCount = (int) ($db->fetchOne(
+            "SELECT COUNT(*) AS c FROM shipment_purchases WHERE shipment_id = ?",
+            [$id]
+        )['c'] ?? 0);
+        if ($purchaseCount < 1) {
+            return 'This shipment has no purchase invoice to update.';
+        }
+
+        if ($this->resolveFreightForwarderId($db, $this->defaultPackingDxbForwarderName()) <= 0) {
+            return 'Union Logistics was not found in Party Master.';
+        }
+
+        return null;
+    }
+
     /** @param array<string,mixed> $shipment */
     private function assertShipmentEditable(array $shipment): void {
         if (($shipment['status'] ?? '') === 'applied') {
@@ -3376,7 +3611,8 @@ class LandedCostController extends BaseController {
     /** @return list<array<string,mixed>> */
     private function purchaseOrdersForForm(Database $db, int $wh, ?int $exceptShipmentId): array {
         return $db->fetchAll(
-            "SELECT po.id, po.po_no, po.date, po.subtotal_kwd, po.currency, po.status, par.name as supplier_name
+            "SELECT po.id, po.po_no, po.date, po.subtotal_kwd, po.other_charges_kwd, po.adjustment_kwd,
+                    po.currency, po.status, par.name as supplier_name
              FROM purchase_orders po
              JOIN parties par ON par.id = po.party_id
              WHERE po.status IN ('draft','paid')
@@ -3497,7 +3733,7 @@ class LandedCostController extends BaseController {
     /** @return list<array<string,mixed>> */
     private function freightForwarderParties(Database $db): array {
         return $db->fetchAll(
-            "SELECT id, name FROM parties WHERE type = 'freight_forwarder' AND is_active = 1 ORDER BY name"
+            "SELECT id, name FROM parties WHERE type = 'freight_forwarder' ORDER BY name"
         );
     }
 
@@ -3535,7 +3771,7 @@ class LandedCostController extends BaseController {
             return null;
         }
         $row = $db->fetchOne(
-            "SELECT id, name, party_code FROM parties WHERE party_code = ? AND is_active = 1",
+            "SELECT id, name, party_code FROM parties WHERE party_code = ?",
             [$code]
         );
         if ($row) {
@@ -3543,7 +3779,7 @@ class LandedCostController extends BaseController {
         }
         if (ctype_digit($code)) {
             $row = $db->fetchOne(
-                "SELECT id, name, party_code FROM parties WHERE id = ? AND is_active = 1",
+                "SELECT id, name, party_code FROM parties WHERE id = ?",
                 [(int) $code]
             );
             if ($row) {
@@ -3579,7 +3815,7 @@ class LandedCostController extends BaseController {
             $id = $this->resolveFreightForwarderId($db, $this->defaultFreightHkForwarderName());
             if ($id > 0) {
                 $row = $db->fetchOne(
-                    "SELECT id, name, party_code FROM parties WHERE id = ? AND is_active = 1",
+                    "SELECT id, name, party_code FROM parties WHERE id = ?",
                     [$id]
                 );
                 if ($row) {
@@ -3595,7 +3831,7 @@ class LandedCostController extends BaseController {
                     continue;
                 }
                 $row = $db->fetchOne(
-                    "SELECT id, name, party_code FROM parties WHERE id = ? AND is_active = 1",
+                    "SELECT id, name, party_code FROM parties WHERE id = ?",
                     [$pid]
                 );
                 if ($row) {
@@ -3662,7 +3898,7 @@ class LandedCostController extends BaseController {
     private function freightDxbForwarderParty(Database $db): ?array {
         $code = $this->defaultFreightDxbPartyCode();
         $row  = $db->fetchOne(
-            "SELECT id, name, party_code FROM parties WHERE party_code = ? AND is_active = 1",
+            "SELECT id, name, party_code FROM parties WHERE party_code = ?",
             [$code]
         );
         if ($row) {
@@ -3670,7 +3906,7 @@ class LandedCostController extends BaseController {
         }
         if (ctype_digit($code)) {
             $row = $db->fetchOne(
-                "SELECT id, name, party_code FROM parties WHERE id = ? AND is_active = 1",
+                "SELECT id, name, party_code FROM parties WHERE id = ?",
                 [(int) $code]
             );
             if ($row) {
@@ -3680,7 +3916,7 @@ class LandedCostController extends BaseController {
         $id = $this->resolveFreightForwarderId($db, $this->defaultFreightDxbForwarderName());
         if ($id > 0) {
             return $db->fetchOne(
-                "SELECT id, name, party_code FROM parties WHERE id = ? AND is_active = 1",
+                "SELECT id, name, party_code FROM parties WHERE id = ?",
                 [$id]
             ) ?: null;
         }
@@ -3711,7 +3947,7 @@ class LandedCostController extends BaseController {
 
     private function forwarderDisplayName(Database $db, int $partyId, string $fallback): string {
         if ($partyId > 0) {
-            $row = $db->fetchOne("SELECT name FROM parties WHERE id = ? AND is_active = 1", [$partyId]);
+            $row = $db->fetchOne("SELECT name FROM parties WHERE id = ?", [$partyId]);
             if (!empty($row['name'])) {
                 return (string) $row['name'];
             }
@@ -3738,7 +3974,7 @@ class LandedCostController extends BaseController {
     private function importPartnerParty(Database $db): ?array {
         $code = $this->importPartnerPartyCode();
         $row  = $db->fetchOne(
-            "SELECT id, name, party_code FROM parties WHERE party_code = ? AND is_active = 1",
+            "SELECT id, name, party_code FROM parties WHERE party_code = ?",
             [$code]
         );
         if ($row) {
@@ -3746,7 +3982,7 @@ class LandedCostController extends BaseController {
         }
         if (ctype_digit($code)) {
             return $db->fetchOne(
-                "SELECT id, name, party_code FROM parties WHERE id = ? AND is_active = 1",
+                "SELECT id, name, party_code FROM parties WHERE id = ?",
                 [(int) $code]
             ) ?: null;
         }
